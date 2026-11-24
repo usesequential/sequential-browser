@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.6
+
+- A click made by a script on the page, not by the person, is recorded only when it forwards the person's own tap, click
+  or key press: on the element the person touched or one that contains it, within 1 second, and once per gesture. Before,
+  any script click within 1 second of the person's last tap counted, and the touch that ends each scroll counted as a tap,
+  so a page that clicked an element in a loop while the person scrolled sent a stream of clicks. A library that forwards a
+  tap on a `<label>` to its form control (FastClick) no longer sends a click for that tap.
+
 ## 1.0.5
 
 - On-screen messages (`$ui_message`) count only what the person can see. A region that is `display:none`,

@@ -1735,12 +1735,15 @@
     // each element's count in it; the clicks past 5 are counted there, not sent.
     var caps = {};
     var capAt = 0;
-    // The last trusted pointerup, touchend or keydown (sequential.autocapture.ts GESTURE_MS).
+    // The last trusted pointerup, touchend or keydown and its target, null once a click used it (sequential.autocapture.ts
+    // GESTURE_MS).
     var gestureAt = -1e9;
+    var gestureEl = null;
 
     function onGesture(ev) {
       if (ev.isTrusted) {
         gestureAt = now();
+        gestureEl = ev.target && ev.target.nodeType === 1 ? ev.target : null;
         if (ev.key === 'Enter') openMsg('submit');
       }
     }
@@ -1749,11 +1752,10 @@
       try {
         var target = ev && ev.target;
         if (!target || target.nodeType !== 1) return;
-        // A script's click (isTrusted false) counts only while the person acts (sequential.autocapture.ts untrusted).
-        if (ev.isTrusted === false) {
-          var ua = window.navigator.userActivation;
-          if (!(ua && ua.isActive) && now() - gestureAt >= 1000) return;
-        }
+        // A script's click (isTrusted false) counts only when it forwards the person's gesture: on its target or an
+        // ancestor, within 1 s, once (sequential.autocapture.ts untrusted).
+        if (ev.isTrusted === false && !(gestureEl && now() - gestureAt < 1000 && target.contains(gestureEl))) return;
+        gestureEl = null;
         openMsg('click');
         var matched = closestMatching(target, INTERACTIVE_SELECTOR);
         if (!matched) return;
