@@ -267,7 +267,8 @@
   var storageOn = false;
   var held = {};
   // What optOut() deletes: every key the SDK writes, except the __sq_opt mark it then sets, and the recorder's
-  // __lx_replay_sample (recorder-boot.js sampledIn: '1:' or '0:' + the session id, written when sampling < 1).
+  // __lx_replay_sample (recorder-boot.js sampledIn: '1:' or '0:' + the session id, written when sampling < 1) and __lx_hu
+  // (heatmap.js, per-URL heat: '<session id>:<hashes of the session's page-address keys>').
   var STORED_KEYS = [
     ['localStorage', '__sq_did'],
     ['localStorage', '__sq_aid'],
@@ -275,7 +276,8 @@
     ['localStorage', '__sq_ith'],
     ['sessionStorage', '__sq_sid'],
     ['sessionStorage', '__lx_replay_sid'],
-    ['sessionStorage', '__lx_replay_sample']
+    ['sessionStorage', '__lx_replay_sample'],
+    ['sessionStorage', '__lx_hu']
   ];
 
   // False only when the browser refused the write.
@@ -1221,16 +1223,67 @@
     for (var i = 0; i < list.length; i++) {
       var p = list[i];
 
-      if (p.luhn_group && !p.luhn_strip) {
-        throw new Error('sequential: rule "' + p.source + '" has luhn_group without luhn_strip');
+      if (p.luhn_group && (!p.luhn_strip || p.flags !== 'g')) {
+        throw new Error('sequential: rule "' + p.source + '" has luhn_group without luhn_strip or flags g');
       }
       patterns.push({
         re: new RegExp(p.source, p.flags),
         keepGroup: p.keep_group,
         prefixGroup: p.prefix_group,
         luhnGroup: p.luhn_group,
-        luhnStrip: p.luhn_strip ? new RegExp(p.luhn_strip, 'g') : null
+        luhnStrip: p.luhn_strip ? new RegExp(p.luhn_strip, 'g') : null,
+        luhn15: p.luhn_strip ? new RegExp('^(?:(?:' + p.luhn_strip + ')*[0-9]){15}') : null,
+        reAt: p.luhn_group ? new RegExp('^(?:' + p.source + ')') : null,
+        sepWhole: p.luhn_strip ? new RegExp('^(?:' + p.luhn_strip + ')$') : null
       });
+    }
+
+    // The card rule, as BE devtools-redact.ts replaceLuhnGated (same vectors): every window is tried, none consumed, and the
+    // one after a %XX escape too; each range that passes Luhn (or its first 15 digits) becomes its whole digit run, REDACTED.
+    function replaceLuhnGated(s, p) {
+      var re = p.re, r = [], m, w, at, i, out = '', last = 0;
+      function consider(at, run) {
+        var d = run.replace(p.luhnStrip, '');
+        if (luhn(d)) r.push([at, at + run.length]);
+        else if (d.length > 15 && luhn(d.slice(0, 15))) r.push([at, at + p.luhn15.exec(run)[0].length]);
+      }
+      re.lastIndex = 0;
+      while ((m = re.exec(s))) {
+        w = m[p.luhnGroup] || '';
+        consider(m.index + m[0].length - w.length, w);
+        if (/^%[0-9A-Fa-f]{2}$/.test(s.substr(m.index, 3))) {
+          at = m.index + 3;
+          w = p.reAt.exec(' ' + s.substr(at, 80));
+          if (w && w[0].length - (w[p.luhnGroup] || '').length === 1) consider(at, w[p.luhnGroup] || '');
+        }
+        re.lastIndex = m.index + 1;
+      }
+      r.sort(function (a, b) { return a[0] - b[0]; });
+      for (i = 0; i < r.length; i++) {
+        if (r[i][0] < last) continue;
+        w = widenToRun(s, r[i][0], r[i][1], p.sepWhole);
+        out += s.slice(last, Math.max(w[0], last)) + REDACTED;
+        last = w[1];
+      }
+      return out + s.slice(last);
+    }
+
+    // [a, b) widened to its whole separated digit run (digits, and single separators with a digit on each side): never split.
+    function widenToRun(s, a, b, sw) {
+      var k, j, D = function (i) { return /[0-9]/.test(s.charAt(i)); };
+      for (;;) {
+        if (D(a - 1)) { a--; continue; }
+        for (k = 0, j = 1; j < 4 && !k; j++) if (a - j > 0 && sw.test(s.substr(a - j, j)) && D(a - j - 1)) k = j;
+        if (!k) break;
+        a -= k;
+      }
+      for (;;) {
+        if (D(b)) { b++; continue; }
+        for (k = 0, j = 1; j < 4 && !k; j++) if (sw.test(s.substr(b, j)) && D(b + j)) k = j;
+        if (!k) break;
+        b += k;
+      }
+      return [a, b];
     }
 
     function replaceWith(p) {
@@ -1239,12 +1292,6 @@
         function group(n) {
           return n ? String(rest[n - 1] == null ? '' : rest[n - 1]) : '';
         }
-        if (p.luhnGroup) {
-          return luhn(group(p.luhnGroup).replace(p.luhnStrip, ''))
-            ? group(p.prefixGroup) + REDACTED
-            : match;
-        }
-
         if (p.prefixGroup) return group(p.prefixGroup) + REDACTED;
         if (p.keepGroup) return group(p.keepGroup) + ' ' + REDACTED;
         return REDACTED;
@@ -1254,6 +1301,7 @@
     function redactText(input) {
       var s = String(input);
       for (var i = 0; i < patterns.length; i++) {
+        if (patterns[i].luhnGroup) { s = replaceLuhnGated(s, patterns[i]); continue; }
         patterns[i].re.lastIndex = 0;
         s = s.replace(patterns[i].re, replaceWith(patterns[i]));
       }

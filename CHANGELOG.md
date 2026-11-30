@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0.7
+
+- A card number of 15 or 16 digits that passes the Luhn check is now removed in more cases when other digits and
+  separators come right before or after it (for example a date or a phone number in front of it). Before, in some of
+  these cases such a card number could be sent. When a card number is found inside a longer run of digits and
+  separators, as in an IBAN, the whole run is removed, never only part of it. A card number joined to other digits with
+  no separator between them is still sent.
+- `optOut()` also deletes `__lx_hu`, the session storage key in which the replay recorder notes the page addresses it
+  sent heat for.
+
 ## 1.0.6
 
 - A click made by a script on the page, not by the person, is recorded only when it forwards the person's own tap, click
