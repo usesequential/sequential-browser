@@ -180,7 +180,7 @@
 
   // Sent once per request, as in sequential.core.ts.
   var SDK_LIB = 'sequential-js';
-  var SDK_VERSION = '1.2.3';
+  var SDK_VERSION = '1.2.4';
 
   // The backend's build-identity rule (BE src/adapters/release.ts), as in sequential.core.ts.
   var RELEASE_PATTERN = /^[\x20-\x7E]{1,64}$/;
@@ -317,11 +317,24 @@
     storageOn = true;
     var writes = held;
     held = {};
+    // The keys wait in the order of their first write. The mark goes before a person's id, and its removal after the new id
+    // and cookie, as in identify() and reset(): the browser can end between two writes.
+    var last = [];
+    ['__sq_ith', '__sq_clm'].forEach(function (key) {
+      var w = writes['localStorage:' + key];
+      if (!w || (w[2] !== null && key === '__sq_clm')) return;
+      delete writes['localStorage:' + key];
+      if (w[2] === null) last.push(w);
+      else storeItem(w[0], w[1], w[2]);
+    });
     for (var name in writes) {
       if (!Object.prototype.hasOwnProperty.call(writes, name)) continue;
       var w = writes[name];
       if (!storeItem(w[0], w[1], w[2]) && (w[1] === '__sq_did' || w[1] === '__sq_sid')) ephemeral = true;
     }
+    last.forEach(function (w) {
+      storeItem(w[0], w[1], w[2]);
+    });
   }
 
   // ─── ids ──────────────────────────────────────────────────────────────────
@@ -371,7 +384,6 @@
   var CLAIM_KEY = '__sq_clm';
   var UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f-]{21}$/;
   var idDomain;
-  var idCookieId = null;
 
   function idLeft(id) {
     return parseInt(id.slice(0, 8) + id.slice(9, 13), 16) + 395 * 864e5 - Date.now();
@@ -416,7 +428,7 @@
           setCookie(ID_COOKIE, id, age, d[i]);
           if (getCookie(ID_COOKIE) === id) idDomain = d[i];
         }
-      if (idDomain) setCookie(ID_COOKIE, (idCookieId = id), age, idDomain);
+      if (idDomain) setCookie(ID_COOKIE, id, age, idDomain);
     }
     return true;
   }
@@ -598,13 +610,17 @@
 
   // idLink: $sq_alias (the cookie's id replaced this host's), or $identify (claims the cookie's id for this host's person).
   var anonId = null;
+  // The person anonId is linked to: null for nobody, '' for somebody else than the stored person (__sq_ith ends in '-', or an
+  // opt-out has deleted it and kept the claim).
+  var anonOwner = null;
+  var claimHeld = false; // this page kept the claim although the current person could still send the link again
   var idLink = null;
 
   try {
     distinctId = readDistinctId();
     var cookieId = null;
     try {
-      idCookieId = cookieId = (ID_COOKIE_ON && liveId(getCookie(ID_COOKIE))) || null;
+      cookieId = (ID_COOKIE_ON && liveId(getCookie(ID_COOKIE))) || null;
     } catch (e) {}
     if (!distinctId || (UUID_V7.test(distinctId) && readLocal(IDENTIFY_HASH_KEY, null) == null)) {
       // The newer id wins (UUIDv7s sort by time; a tie breaks alike on every host); the older is linked onto it.
@@ -616,7 +632,12 @@
     } else {
       // No cookie: the id this host claimed.
       anonId = cookieId || liveId(readLocal(CLAIM_KEY, null)) || uuidv7(Date.now());
-      if (cookieId && readLocal(CLAIM_KEY, null) !== cookieId) idLink = ['$identify', { $anon_distinct_id: cookieId }];
+      var claimed = readLocal(CLAIM_KEY, null);
+      // '-': somebody else's, never brought back as the id.
+      if (claimed === anonId + '-') anonOwner = '';
+      else if (claimed === anonId) anonOwner = /[\da-f]$/.test(readLocal(IDENTIFY_HASH_KEY, null)) ? distinctId : '';
+      else if (cookieId) idLink = ['$identify', { $anon_distinct_id: cookieId }];
+      else anonOwner = distinctId;
     }
     if (anonId !== cookieId) storeItem('cookie', ID_COOKIE, anonId);
     session = readSession();
@@ -1036,7 +1057,10 @@
 
       var size;
       try {
-        size = byteLength(JSON.stringify(outgoing));
+        // Queued as it is now: the page may change its objects before the batch goes.
+        size = JSON.stringify(outgoing);
+        outgoing = JSON.parse(size);
+        size = byteLength(size);
       } catch (e) {
         return;
       }
@@ -1116,9 +1140,17 @@
     try {
       if (!idLink || optedOut || DISABLED) return;
       captureInternal(idLink[0], idLink[1]);
-      if (idLink[0] === '$identify') writeLocal(CLAIM_KEY, anonId);
+      if (idLink[0] === '$identify') {
+        writeLocal(CLAIM_KEY, anonId);
+        anonOwner = distinctId;
+      }
       idLink = null;
     } catch (e) {}
+  }
+
+  function writeIdentifyHash(hash) {
+    memoryIdentifyHash = hash;
+    writeLocal(IDENTIFY_HASH_KEY, anonOwner === null || anonOwner === distinctId ? hash : hash + '-');
   }
 
   function identify(newDistinctId, props) {
@@ -1131,32 +1163,49 @@
       // __sq_ith is written on every identify, with no traits too: a stored one says the stored id is a person's.
       var hash = identifyHash(newDistinctId, hasTraits ? props : {});
       var stored = readLocal(IDENTIFY_HASH_KEY, memoryIdentifyHash);
+      // '0' or '0-' (forgetStorage) is for the next page only: this one knows whose its id is.
+      if (stored) stored = /^0-?$/.test(stored) ? null : stored.replace('-', '');
       if (previous === newDistinctId) {
         // Same person again (a reload): changed traits still go out; the same traits, or none, send nothing. None
         // keeps the stored hash, and writes one only where there is none (an id identified before ith was always set).
         if (hasTraits ? hash === stored : stored !== null && stored !== undefined) return;
-        memoryIdentifyHash = hash;
-        writeLocal(IDENTIFY_HASH_KEY, hash);
+        writeIdentifyHash(hash);
         if (hasTraits) captureInternal('$identify', assign({}, props));
         return;
       }
-      memoryIdentifyHash = hash;
-      writeLocal(IDENTIFY_HASH_KEY, hash);
       distinctId = newDistinctId;
-      writeDistinctId(newDistinctId);
 
       var merged = assign({}, props);
-      if (stored === null || stored === undefined) {
+      // Only this page's own anonymous id is claimed. Any other previous id is a person's, also when the mark (__sq_ith)
+      // is gone: an optOut() deletes it, and so does another tab.
+      if ((stored === null || stored === undefined) && previous === anonId) {
         contextDistinctId = previous;
         merged.$anon_distinct_id = previous;
-        if (previous === idCookieId) writeLocal(CLAIM_KEY, previous);
+        writeLocal(CLAIM_KEY, previous);
+        anonOwner = newDistinctId;
       } else {
         // Another person on this browser (no reset): the previous id is a person, not an anonymous visitor, so it is
         // no claim. Sent as one, it moved that person's history to this one (the People duplicate, 2026-10-23).
         contextDistinctId = newDistinctId;
       }
+      writeIdentifyHash(hash);
+      writeDistinctId(newDistinctId); // after its mark, as in forgetStorage
       captureInternal('$identify', merged);
+      keepClaim();
     } catch (e) {}
+  }
+
+  // After an optOut() the claim is gone and the next page links anonId to the person it finds: right for its owner, whose
+  // link the opt-out may have dropped, and wrong for anybody else. Not when another tab has replaced the cookie.
+  function keepClaim() {
+    if (anonOwner === null || getCookie(ID_COOKIE) !== anonId) return;
+    if (anonOwner !== distinctId && readLocal(CLAIM_KEY, null) !== anonId) {
+      claimHeld = true;
+      writeLocal(CLAIM_KEY, anonId + '-');
+    } else if (anonOwner === distinctId && claimHeld) {
+      claimHeld = false;
+      writeLocal(CLAIM_KEY, null);
+    }
   }
 
   // $account on an id change (empty traits too) or on traits that differ from the last sent (__sq_ath).
@@ -1207,12 +1256,13 @@
       memoryIdentifyHash = null;
       writeLocal(ACCOUNT_ID_KEY, null);
       writeLocal(ACCOUNT_HASH_KEY, null);
-      writeLocal(IDENTIFY_HASH_KEY, null);
-      writeLocal(CLAIM_KEY, null);
       anonId = distinctId = uuidv7(Date.now());
       writeDistinctId(distinctId);
       storeItem('cookie', ID_COOKIE, anonId);
-      idLink = null;
+      writeLocal(IDENTIFY_HASH_KEY, null);
+      writeLocal(CLAIM_KEY, null);
+      idLink = anonOwner = null;
+      claimHeld = false;
       session = startNewSession(Date.now());
       clearContextCookie();
       contextDistinctId = distinctId;
@@ -1221,16 +1271,12 @@
   }
 
   function optOut() {
-    stopAll();
-    // The one key an opted-out visitor keeps: the choice, with no id (G-12).
-    try {
-      window.localStorage.setItem(OPT_OUT_KEY, '1');
-    } catch (e) {}
+    stopAll(true);
   }
 
   // optOut() without the write: for a choice that another tab or copy stored. That tab can have opted in again, which a
   // browser may show here only later, so writing it back would opt the visitor out again.
-  function stopAll() {
+  function stopAll(store) {
     try {
       optedOut = true;
       optOuts++;
@@ -1242,6 +1288,11 @@
       } catch (e) {}
       try {
         window.__lxReplayOptedOut = true;
+      } catch (e) {}
+      // The one key an opted-out visitor keeps: the choice, with no id (G-12). Before the ids go: the browser can end between
+      // two writes, and the next page then finishes this.
+      try {
+        if (store) window.localStorage.setItem(OPT_OUT_KEY, '1');
       } catch (e) {}
       flushOpenSignals(); // an open rage burst or dead click ends unsent
 
@@ -1275,6 +1326,11 @@
         if (RECORDER_KEY.test(name)) tab.removeItem(name);
       });
     } catch (e) {}
+    claimHeld = anonOwner !== null && anonOwner !== distinctId;
+    if (claimHeld) writeLocal(CLAIM_KEY, anonId + '-');
+    // The id stays a person's: without a mark the next page takes a UUIDv7 for an anonymous id. So the mark is written
+    // first: the browser can end between two writes.
+    if (distinctId !== anonId) writeLocal(IDENTIFY_HASH_KEY, claimHeld ? '0-' : '0');
     writeDistinctId(distinctId);
     storeItem('cookie', ID_COOKIE, anonId);
     writeSession(session);
@@ -1298,11 +1354,14 @@
         dropEarlyErrors();
       }
       optedOut = false;
+      // The anonymous id written back now does not get the mark of a person whom another tab wrote back before it.
+      if (held['localStorage:' + DISTINCT_ID_KEY] && distinctId === anonId && /^0-?$/.test(readLocal(IDENTIFY_HASH_KEY, '')))
+        writeLocal(IDENTIFY_HASH_KEY, null);
+      if (!DISABLED) startStorage();
       try {
         window.localStorage.removeItem(OPT_OUT_KEY);
       } catch (e) {}
       markStuck = readOptOut();
-      if (!DISABLED) startStorage();
       sendIdLink();
       // A recorder that boots from here records; one this page load already stopped stays stopped (fail closed).
       window.__lxReplayOptedOut = false;
@@ -2409,7 +2468,9 @@
   window.sequential = api;
 
   // Opted out by another tab: this tab's sessionStorage can still hold a session and a recording from before it.
-  if (readOptOut()) forgetStorage();
+  // An id still stored: the browser ended inside that optOut(), after the choice. So this page finishes it, cookies too.
+  // Not on every load: a sibling host that is not opted out shares the visitor cookie.
+  if (readOptOut()) readDistinctId() ? stopAll() : forgetStorage();
 
   sendIdLink(); // before the queue's identify()
 
