@@ -1,5 +1,62 @@
 # Changelog
 
+## 1.2.3
+
+- **If your page uses the npm package with `optOut: true` and also loads the recorder with its own script tag, change that tag:** add `data-opt-out` to it, or remove it, because the package loads the recorder itself. Before, that recorder recorded visitors who had not agreed. Now the package holds a recorder that starts after it. If the tag runs before the package, the recorder stops only when it next sends, and then it stays stopped on that page, also after a later `optIn()`. With the default settings, it sends within about 10 seconds after it has recorded something. If your project sets a longer upload interval or minimum duration, this can take up to about 60 seconds. In a background tab, it can take longer. If `optIn()` comes before that send, the recorder goes on, and it also sends what it recorded before the `optIn()`. So without the change, you can record visitors who have not agreed yet, and lose recordings of visitors who agree.
+- After `optOut()`, the SDK no longer sends events that it captured before it. Before, it could still send them, or something else from before it, in six cases:
+  - a request had failed, and the SDK was waiting to try it again;
+  - Sequential's answer asked the SDK to wait, and it arrived after the `optOut()`;
+  - with the install snippet, `optOut()` was called before the SDK had loaded, after a `flush()` or after enough events to fill a request;
+  - `optIn()` came right after `optOut()`, while the SDK was still measuring a rage click or a dead click;
+  - `optIn()` came right after `optOut()`, before the SDK had loaded its settings: the first pageview could carry the address that the page had before the `optOut()`;
+  - `optIn()` came after `optOut()` on the same page, and the tab still held the recording of an earlier short page: that recording was sent.
+
+  A request that had already started is not recalled.
+
+- The SDK now reads the stored choice before each request that sends events. So when a page runs two copies of this version, `optOut()` on one of them also stops the other, unless the browser blocks storage or `optIn()` follows before the other copy's next request. The other copy then stays stopped until the next page load or its own `optIn()`: an `optIn()` on the first copy does not start it. Before, the other copy went on sending until the next page load.
+- When `optOut()` was called where this copy of the SDK had not noticed it yet, `optIn()` now first drops everything that this copy had captured and not sent. Before, events from during the opt-out could be sent in two cases: another copy of the SDK on the same page had called `optOut()`, or `optOut()` was called on another page, the visitor went back, and the restored page called `optIn()` at once. If the session recorder had started on that page, it stays stopped there until the next page load.
+- Not changed: properties set with `register()` before or during an opt-out stay in the page's memory, and are sent with the events after an `optIn()` on the same page. Call `unregister()` or `reset()` to remove them.
+- With the npm package's `optOut: true`, errors that the install snippet kept from before an `optIn()` are no longer sent after it, if the recorder starts after that `optIn()`.
+- `optIn()` right after `optOut()` now holds in the tab that calls it when the site is also open in another tab. Before, the other tab could opt the visitor out again.
+- A rage click or a dead click made while the visitor is opted out is no longer sent when `optIn()` follows at once.
+- `optOut()` now also deletes the recorder's own keys in `sessionStorage`. Before, one of them kept the session id until the tab was closed. A tab that was on another site during the `optOut()` deletes them when it next loads the SDK, if the visitor is still opted out then. If the visitor has opted in again by then, that tab keeps them, and it can still send the recording of a page that the visitor left early. A recorder that was still starting could also write a key after the `optOut()`: `__lx_replay_full` (`1` or `0`, no id), or, when the page loads the recorder with its own script tag, `__lx_replay_sid` (a new session id). An update of the recorder, which does not need this version, ends that. If a page still ran the older recorder, the SDK deletes these keys at its next load in that tab, if the visitor is still opted out.
+- When `optOut()` was called while the SDK was loading its settings, and the settings arrived before a later `optIn()` on the same page, that `optIn()` now loads the settings again and starts autocapture and the session recorder. Before, they started only on the next page load.
+- `optIn()` and then `optOut()`, both called before the SDK had loaded, no longer make the SDK ask for its settings.
+- When `optIn()` was called before the SDK had loaded, the SDK asked for its settings twice and added the recorder's script twice. Now it does both once.
+- `optOut()` now stops the session recorder first, before it deletes the stored ids and saves the choice.
+
+## 1.2.2
+
+- `optOut()` now also empties the errors that the install snippet keeps for the session recorder until the recorder starts. Before, if `optIn()` came later on the same page and the recorder started after it, the recorder could send errors kept before the `optOut()`. Now none of them is sent after the `optOut()`. An install without the snippet, or with an older snippet, is unchanged. Nothing else changed.
+
+## 1.2.1
+
+- `$nav_dir` and `$nav_user` are now sent only in Chromium-based browsers, recognised by two features rather than by the user agent: there is no `WebKitPoint`, and `CSS.supports('-webkit-app-region', 'drag')` is true. Safari, every browser on iOS and Firefox do not send them. Version 1.2.0 also sent them in Safari and in every browser on iOS, which use WebKit, and there they could be wrong. Where the check cannot run, neither is sent. `$nav` and the pageview are unchanged. Nothing about the check is sent.
+
+## 1.2.0
+
+- A pageview made by moving through the browser's history now also says which way, and who moved, in browsers whose
+  Navigation API names both history entries of the move. `$nav_dir` is `back` or `forward`, or empty when the browser
+  does not say. `$nav_user` is `true` when the person used the browser's Back or Forward, and `false` when the page's
+  own script moved through the history (for example `history.back()`). `$nav_user` is sent only together with a
+  `back` or `forward` direction. Both are on the one pageview that the move makes, also when the page's router answers
+  it with its own history change. `$nav` is unchanged. On every other pageview, and in browsers without the Navigation
+  API, neither is sent.
+
+## 1.1.1
+
+- Each request that sends events now carries the SDK's name and version, `sequential-js` and `1.1.1`, so Sequential
+  can tell which versions are in use. They depend only on the version of the SDK, never on the visitor. Sequential
+  stores them on each of those events as `$lib` and `$lib_version`, the keys PostHog's SDKs use. If page code sets
+  `$lib` or `$lib_version` on an event, Sequential drops it.
+
+## 1.1.0
+
+- The SDK keeps each visitor's anonymous id in a first-party cookie on your site's own domain, named `__sq_id_` and an 8-character code for your project, so a visitor who moves between your subdomains counts as one person. It is on by default. To keep a separate id on each subdomain, pass `cookie: false`. To choose the cookie's domain, pass `cookieDomain`. See https://www.usesequential.com/docs/sequential#the-visitor-cookie.
+- An anonymous id ends 13 months after it was made, also with `cookie: false`. The visitor then gets a new anonymous id.
+- A new `localStorage` key, `__sq_clm`, holds the cookie's id that this host already linked to an identified person. `reset()` and `optOut()` delete it.
+- `reset()` also writes the new anonymous id into the cookie, so every subdomain starts the new visitor.
+
 ## 1.0.7
 
 - A card number of 15 or 16 digits that passes the Luhn check is now removed in more cases when other digits and

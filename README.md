@@ -68,6 +68,8 @@ sequential.capture('checkout_started', { plan: 'pro' });
 | `autocapture: false` | `data-autocapture="false"` | No automatic page views, clicks or form submits. |
 | `identityText: false` | `data-identity-text="off"` | No check for the signed-in person's name and email in click text. |
 | `contextCookieDomain` | `data-context-cookie-domain` | `Domain=` for the context cookie `__sq_ctx`. |
+| `cookie: false` | `data-cookie="off"` | No visitor cookie: each subdomain keeps its own visitor id. |
+| `cookieDomain` | `data-cookie-domain` | `Domain=` for the visitor cookie (`__sq_id_` and your project's code). |
 
 Without `key` and `api`, `init()` writes one error to the console and sends nothing.
 
@@ -81,9 +83,14 @@ consentBanner.onAccept(() => sequential.optIn());
 ```
 
 Before opt-in, and while a visitor is opted out, the SDK stores no id, no session value and no cookie on the device.
-With `optOut: true`, it stores nothing at all. `optOut()` deletes the ids that the SDK stored and keeps one key,
+With `optOut: true`, it stores nothing at all. If the page also loads the recorder with its own script tag, put
+`data-opt-out` on that tag too, or remove it. `optOut()` deletes the ids that the SDK stored and keeps one key,
 `__sq_opt`, that holds only the visitor's choice, so the opt-out stays in force on the next pages. `optIn()` deletes
 it.
+
+## The visitor cookie
+
+From version 1.1.0, the SDK keeps the visitor's anonymous id in a first-party cookie on your site's own domain, named `__sq_id_` and an 8-character code for your project, so a visitor who moves between your subdomains counts as one person. It lasts 13 months from when the id was made. Safari keeps it for up to 7 days. Every subdomain of that domain receives it, also a subdomain that another company hosts for you. List it with your analytics cookies. To keep a separate id on each subdomain, pass `cookie: false`. See https://www.usesequential.com/docs/sequential#the-visitor-cookie.
 
 ## Methods
 

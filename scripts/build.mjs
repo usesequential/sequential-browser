@@ -83,6 +83,8 @@ function init(options) {
   if (own('optOut') === true) values['data-opt-out'] = '';
   if (own('autocapture') === false) values['data-autocapture'] = 'false';
   if (own('identityText') === false) values['data-identity-text'] = 'off';
+  if (own('cookie') === false) values['data-cookie'] = 'off';
+  if (typeof own('cookieDomain') === 'string') values['data-cookie-domain'] = own('cookieDomain');
   boot({
     getAttribute: function (name) {
       return Object.prototype.hasOwnProperty.call(values, name) ? values[name] : null;

@@ -14,11 +14,14 @@
  * opt-out holds across page loads; optIn() deletes it. data-opt-out writes nothing.
  *   data-autocapture="false"  optional. Autocapture is on by default.
  *   data-context-cookie-domain  optional. `Domain=` for the context cookie, for a backend on another subdomain.
+ *   data-cookie="off" / data-cookie-domain  optional. No visitor cookie / its `Domain=` (default: the registrable one).
+ * THE VISITOR COOKIE `__sq_id_<the key's FNV-1a, 8 hex>`: the anonymous id, per project, shared by the site's subdomains;
+ * ends 395 days after the id was made.
  * WITHOUT ATTRIBUTES (a loader that cannot set them, such as a GTM gallery template's injectScript), set before this
  * file loads: window.sequentialConfig = { key: 'sq_sequential_…', api: 'https://<ingest host>', release: '…' }.
  * Read once, only when this file's own tag has no data-key, and only when it is an own property of window holding a
  * plain object with a valid key; otherwise the page's tags decide, as before. api must be an https origin. Only
- * key, api and release are read.
+ * key, api, release, cookie (false: off) and cookieDomain are read.
  * THE CONTEXT COOKIE `__sq_ctx` (BE spec 2026-10-12 backend SDK §4.4): the visitor id and the session id, for the
  * site's own backend. Written while the SDK records, when the value changes or the last write is 15 minutes old.
  * Path=/; SameSite=Lax; Secure on https; Max-Age = the session idle limit; no HttpOnly; no Domain unless the tag
@@ -69,7 +72,7 @@
   // returned as a tag-shaped object, so attr()/hasAttr() and every check below them stay the same for both paths.
   var CONFIG_KEY_PATTERN = /^sq_sequential_[A-Za-z0-9]{1,64}$/;
   var CONFIG_API_PATTERN = /^https:\/\/[A-Za-z0-9.-]+(:[0-9]{1,5})?\/*$/;
-  var CONFIG_NAMES = ['key', 'api', 'release'];
+  var CONFIG_NAMES = ['key', 'api', 'release', 'cookie', 'cookieDomain'];
 
   function ownValue(object, name) {
     return Object.prototype.hasOwnProperty.call(object, name) ? object[name] : undefined;
@@ -112,6 +115,9 @@
       }
       var release = configString(config, 'release');
       if (release !== null && release !== '') values['data-release'] = release;
+      if (ownValue(config, 'cookie') === false) values['data-cookie'] = 'off';
+      var cookieDomain = configString(config, 'cookieDomain');
+      if (cookieDomain !== null) values['data-cookie-domain'] = cookieDomain;
 
       var unread = [];
       var names = Object.keys(config);
@@ -121,7 +127,7 @@
       if (unread.length) {
         logWarn(
           ('window.sequentialConfig.' + unread.sort().join(', ')).slice(0, 120) +
-            ': not read (only key, api and release are). To hold events until consent, fire the tag after consent' +
+            ': not read (only key, api, release, cookie and cookieDomain are). To hold events until consent, fire the tag after consent' +
             ' or call sequential.optOut().'
         );
       }
@@ -172,6 +178,10 @@
     }
   }
 
+  // Sent once per request, as in sequential.core.ts.
+  var SDK_LIB = 'sequential-js';
+  var SDK_VERSION = '1.2.3';
+
   // The backend's build-identity rule (BE src/adapters/release.ts), as in sequential.core.ts.
   var RELEASE_PATTERN = /^[\x20-\x7E]{1,64}$/;
   var RELEASE_PLACEHOLDERS = ['undefined', 'null', 'none', '(null)'];
@@ -196,6 +206,12 @@
   if (COOKIE_DOMAIN !== null && !/^[A-Za-z0-9.-]+$/.test(COOKIE_DOMAIN)) {
     logError('data-context-cookie-domain is not a domain; the context cookie is host-only.');
     COOKIE_DOMAIN = null;
+  }
+  var ID_COOKIE_ON = attr(TAG, 'data-cookie') !== 'off';
+  var ID_COOKIE_DOMAIN = attr(TAG, 'data-cookie-domain');
+  if (ID_COOKIE_DOMAIN !== null && !/^[A-Za-z0-9.-]+$/.test(ID_COOKIE_DOMAIN)) {
+    logError('data-cookie-domain is not a domain; it is not used.');
+    ID_COOKIE_DOMAIN = null;
   }
   if (RELEASE_ATTRIBUTE !== null && RELEASE === undefined) {
     logError('data-release is not a release (1 to 64 printable ASCII characters); events are sent without one.');
@@ -266,19 +282,20 @@
   // out, so a queued optOut() also writes nothing. Meanwhile each write waits in `held` (null removes).
   var storageOn = false;
   var held = {};
-  // What optOut() deletes: every key the SDK writes, except the __sq_opt mark it then sets, and the recorder's
-  // __lx_replay_sample (recorder-boot.js sampledIn: '1:' or '0:' + the session id, written when sampling < 1) and __lx_hu
-  // (heatmap.js, per-URL heat: '<session id>:<hashes of the session's page-address keys>').
+  // What optOut() deletes, with every sessionStorage key of the recorder (RECORDER_KEY): every key the SDK writes, except
+  // the __sq_opt mark it then sets.
   var STORED_KEYS = [
+    ['sessionStorage', '__lx_replay_park'],
     ['localStorage', '__sq_did'],
     ['localStorage', '__sq_aid'],
     ['localStorage', '__sq_ath'],
     ['localStorage', '__sq_ith'],
-    ['sessionStorage', '__sq_sid'],
-    ['sessionStorage', '__lx_replay_sid'],
-    ['sessionStorage', '__lx_replay_sample'],
-    ['sessionStorage', '__lx_hu']
+    ['localStorage', '__sq_clm'],
+    ['sessionStorage', '__sq_sid']
   ];
+  // The recorder's (BE public/replay: recorder-boot.js, heatmap.js, textfit.js). __lx_replay_park holds the recording of a
+  // page left early, which the next page of the session sends: by name too, for a page that replaces sessionStorage.
+  var RECORDER_KEY = /^(__lx_|sq_textfit_n:)/;
 
   // False only when the browser refused the write.
   function storeItem(area, key, value) {
@@ -287,6 +304,7 @@
       return true;
     }
     try {
+      if (area === 'cookie') return writeIdCookie(value);
       if (value === null) window[area].removeItem(key);
       else window[area].setItem(key, value);
       return true;
@@ -345,6 +363,62 @@
       '-' +
       hex.slice(20)
     );
+  }
+
+  // ─── the visitor cookie __sq_id (core.ts writeIdCookie) ──────────────────
+
+  var ID_COOKIE = '__sq_id_' + ('0000000' + fnv(String(KEY)).toString(16)).slice(-8);
+  var CLAIM_KEY = '__sq_clm';
+  var UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f-]{21}$/;
+  var idDomain;
+  var idCookieId = null;
+
+  function idLeft(id) {
+    return parseInt(id.slice(0, 8) + id.slice(9, 13), 16) + 395 * 864e5 - Date.now();
+  }
+
+  function liveId(id) {
+    return UUID_V7.test(id) && idLeft(id) > 0 ? id : null;
+  }
+
+  function getCookie(name) {
+    var m = String(document.cookie).match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
+    return m && m[1];
+  }
+
+  function setCookie(name, value, age, domain) {
+    document.cookie =
+      name +
+      '=' +
+      value +
+      '; Path=/; Max-Age=' +
+      age +
+      '; SameSite=Lax' +
+      (domain ? '; Domain=' + domain : '') +
+      (window.location.protocol === 'https:' ? '; Secure' : '');
+  }
+
+  // null clears it on every parent. Else data-cookie-domain, or the shortest parent the browser keeps it on: never a
+  // public suffix (co.uk, vercel.app), which a browser refuses. None on an IP or a single-label host.
+  function writeIdCookie(id) {
+    var h = String(window.location.hostname).toLowerCase();
+    var l = h.split('.');
+    var d = [];
+    var age = id && Math.floor(idLeft(id) / 1000);
+    if (/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(h) && !/^[\d.]+$/.test(h))
+      for (var i = l.length - 2; i >= 0; i--) d.push(l.slice(i).join('.'));
+    if (id === null) {
+      d = d.concat(ID_COOKIE_DOMAIN || []);
+      for (i = 0; i < d.length; i++) setCookie(ID_COOKIE, '', 0, d[i]);
+    } else if (ID_COOKIE_ON && liveId(id) && getCookie(ID_COOKIE) !== id) {
+      if (idDomain === undefined)
+        for (idDomain = ID_COOKIE_DOMAIN, i = 0; !idDomain && i < d.length; i++) {
+          setCookie(ID_COOKIE, id, age, d[i]);
+          if (getCookie(ID_COOKIE) === id) idDomain = d[i];
+        }
+      if (idDomain) setCookie(ID_COOKIE, (idCookieId = id), age, idDomain);
+    }
+    return true;
   }
 
   // ─── identity (§5.4) ──────────────────────────────────────────────────────
@@ -417,13 +491,17 @@
   function accountHash(id, traits) {
     var pairs = [];
     for (var i = 0; i < traits.length; i++) pairs.push([traits[i].name, traits[i].value]);
-    var text = JSON.stringify([id, pairs]);
+    return fnv(JSON.stringify([id, pairs])).toString(16);
+  }
+
+  // FNV-1a, 32 bits.
+  function fnv(text) {
     var h = 0x811c9dc5;
     for (var j = 0; j < text.length; j++) {
       h ^= text.charCodeAt(j);
       h = (h + (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24)) >>> 0;
     }
-    return h.toString(16);
+    return h;
   }
 
   // __sq_ith: a hash of the last identify id + traits sent (keys sorted, values as JSON), never the traits themselves.
@@ -434,13 +512,7 @@
       var v = JSON.stringify(props[keys[i]]);
       pairs.push([keys[i], v === undefined ? '' : v]);
     }
-    var text = JSON.stringify([id, pairs]);
-    var h = 0x811c9dc5;
-    for (var j = 0; j < text.length; j++) {
-      h ^= text.charCodeAt(j);
-      h = (h + (h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24)) >>> 0;
-    }
-    return h.toString(16);
+    return fnv(JSON.stringify([id, pairs])).toString(16);
   }
 
   var IDENTIFY_HASH_KEY = '__sq_ith';
@@ -511,24 +583,49 @@
   }
 
   var optedOut = readOptOut() || OPT_OUT_ATTRIBUTE;
+  var optOuts = 0; // a batch sent before an optOut() is never sent again, not even after an optIn()
+  var markStuck = false; // optIn() could not delete the stored choice: do not read it again on this page
+  var optOutQueued = false; // the install stub's queue still holds an optOut(): send nothing before it
+  // Tells a recorder that the page loads with its own tag, which cannot see the npm package's `optOut: true`. An earlier
+  // optIn() on this page (false) stands, and the hook is not called: an optIn() at once then keeps a running recorder.
+  try {
+    if (OPT_OUT_ATTRIBUTE && window.__lxReplayOptedOut !== false) window.__lxReplayOptedOut = true;
+  } catch (e) {}
 
   var stopped = false;
   var distinctId;
   var session;
 
+  // idLink: $sq_alias (the cookie's id replaced this host's), or $identify (claims the cookie's id for this host's person).
+  var anonId = null;
+  var idLink = null;
+
   try {
     distinctId = readDistinctId();
-    if (!distinctId) {
-      distinctId = uuidv7(Date.now());
-      writeDistinctId(distinctId);
+    var cookieId = null;
+    try {
+      idCookieId = cookieId = (ID_COOKIE_ON && liveId(getCookie(ID_COOKIE))) || null;
+    } catch (e) {}
+    if (!distinctId || (UUID_V7.test(distinctId) && readLocal(IDENTIFY_HASH_KEY, null) == null)) {
+      // The newer id wins (UUIDv7s sort by time; a tie breaks alike on every host); the older is linked onto it.
+      var own = liveId(distinctId);
+      var older = own && cookieId && own !== cookieId && (own < cookieId ? own : cookieId);
+      if (older) idLink = ['$sq_alias', { $prev_anon_id: older }];
+      anonId = older && older === cookieId ? own : cookieId || own || uuidv7(Date.now());
+      if (anonId !== distinctId) writeDistinctId((distinctId = anonId));
+    } else {
+      // No cookie: the id this host claimed.
+      anonId = cookieId || liveId(readLocal(CLAIM_KEY, null)) || uuidv7(Date.now());
+      if (cookieId && readLocal(CLAIM_KEY, null) !== cookieId) idLink = ['$identify', { $anon_distinct_id: cookieId }];
     }
+    if (anonId !== cookieId) storeItem('cookie', ID_COOKIE, anonId);
     session = readSession();
     if (!session) session = startNewSession(Date.now());
     else publishReplaySessionId(session.id);
   } catch (e) {
     ephemeral = true;
     var bootTime = Date.now();
-    distinctId = uuidv7(bootTime);
+    anonId = distinctId = uuidv7(bootTime);
     memoryDistinctId = distinctId;
     session = { id: uuidv7(bootTime), startedAt: bootTime, lastActivity: bootTime };
     memorySession = session;
@@ -546,16 +643,7 @@
     contextWritten = value;
     contextWrittenAt = Date.now();
     try {
-      var secure = window.location.protocol === 'https:';
-      document.cookie =
-        CONTEXT_COOKIE +
-        '=' +
-        value +
-        '; Path=/; Max-Age=' +
-        (value ? IDLE_LIMIT_MS / 1000 : 0) +
-        '; SameSite=Lax' +
-        (COOKIE_DOMAIN ? '; Domain=' + COOKIE_DOMAIN : '') +
-        (secure ? '; Secure' : '');
+      setCookie(CONTEXT_COOKIE, value, value ? IDLE_LIMIT_MS / 1000 : 0, COOKIE_DOMAIN);
     } catch (e) {}
   }
 
@@ -659,7 +747,7 @@
 
   function buildEnvelope(events) {
     try {
-      return JSON.stringify({ key: KEY, sent_at: new Date(Date.now()).toISOString(), events: events });
+      return JSON.stringify({ key: KEY, sent_at: new Date(Date.now()).toISOString(), lib: SDK_LIB, lib_version: SDK_VERSION, events: events });
     } catch (e) {
       return null;
     }
@@ -788,8 +876,8 @@
     }
   }
 
-  function holdRateLimited(events, sec) {
-    if (stopped) return;
+  function holdRateLimited(events, sec, era) {
+    if (stopped || era !== optOuts) return;
     var now = Date.now();
     var keep = [];
     for (var i = 0; i < events.length; i++) {
@@ -816,11 +904,20 @@
     trimHeld();
   }
 
+  // Read before every send: another copy of the SDK on this page, or another tab while this page was in the Back cache,
+  // stores the choice and no storage event comes here.
+  function optedOutNow() {
+    if (!optedOut && !markStuck && readOptOut()) stopAll();
+    return optedOut;
+  }
+
   function attemptSend(body, attempt, events) {
+    if (optedOutNow()) return Promise.resolve();
+    var era = optOuts;
     function retry() {
       if (attempt >= MAX_SEND_ATTEMPTS) return;
       return sleep(RETRY_BASE_MS * Math.pow(2, attempt - 1)).then(function () {
-        if (!stopped) return attemptSend(body, attempt + 1, events);
+        if (!stopped && era === optOuts) return attemptSend(body, attempt + 1, events);
       });
     }
     return postOnce(body).then(function (res) {
@@ -829,14 +926,14 @@
 
         if (res.status === 429) {
           return bodyOf(res).then(function (b) {
-            holdRateLimited(events, retryAfterSecOf(res, b));
+            holdRateLimited(events, retryAfterSecOf(res, b), era);
           });
         }
         // The backend is shedding load: hold and wait like a 429. Any other 503 keeps the quick retry.
         if (res.status === 503) {
           return bodyOf(res).then(function (b) {
             if (b && b.error === 'overloaded') {
-              holdRateLimited(events, retryAfterSecOf(res, b));
+              holdRateLimited(events, retryAfterSecOf(res, b), era);
               return;
             }
             return retry();
@@ -871,7 +968,7 @@
 
   function flush() {
     try {
-      if (queue.length === 0 && heldBatches.length === 0) return Promise.resolve();
+      if (optOutQueued || (queue.length === 0 && heldBatches.length === 0)) return Promise.resolve();
       clearFlushTimer();
       // Paused by a 429: the pause's own timer flushes what is held when it ends.
       if (pauseTimer !== null) return Promise.resolve();
@@ -893,7 +990,7 @@
 
   function drain() {
     try {
-      if (optedOut || DISABLED || stopped) return null;
+      if (DISABLED || stopped || optedOutNow()) return null;
       if (queue.length === 0 && heldBatches.length === 0) return null;
       clearFlushTimer();
       // The page is going: what is held goes in the one beacon too, oldest first.
@@ -1015,6 +1112,15 @@
 
   learnIdentity(String(distinctId));
 
+  function sendIdLink() {
+    try {
+      if (!idLink || optedOut || DISABLED) return;
+      captureInternal(idLink[0], idLink[1]);
+      if (idLink[0] === '$identify') writeLocal(CLAIM_KEY, anonId);
+      idLink = null;
+    } catch (e) {}
+  }
+
   function identify(newDistinctId, props) {
     try {
       if (optedOut || DISABLED) return;
@@ -1043,6 +1149,7 @@
       if (stored === null || stored === undefined) {
         contextDistinctId = previous;
         merged.$anon_distinct_id = previous;
+        if (previous === idCookieId) writeLocal(CLAIM_KEY, previous);
       } else {
         // Another person on this browser (no reset): the previous id is a person, not an anonymous visitor, so it is
         // no claim. Sent as one, it moved that person's history to this one (the People duplicate, 2026-10-23).
@@ -1101,8 +1208,11 @@
       writeLocal(ACCOUNT_ID_KEY, null);
       writeLocal(ACCOUNT_HASH_KEY, null);
       writeLocal(IDENTIFY_HASH_KEY, null);
-      distinctId = uuidv7(Date.now());
+      writeLocal(CLAIM_KEY, null);
+      anonId = distinctId = uuidv7(Date.now());
       writeDistinctId(distinctId);
+      storeItem('cookie', ID_COOKIE, anonId);
+      idLink = null;
       session = startNewSession(Date.now());
       clearContextCookie();
       contextDistinctId = distinctId;
@@ -1111,23 +1221,40 @@
   }
 
   function optOut() {
+    stopAll();
+    // The one key an opted-out visitor keeps: the choice, with no id (G-12).
+    try {
+      window.localStorage.setItem(OPT_OUT_KEY, '1');
+    } catch (e) {}
+  }
+
+  // optOut() without the write: for a choice that another tab or copy stored. That tab can have opted in again, which a
+  // browser may show here only later, so writing it back would opt the visitor out again.
+  function stopAll() {
     try {
       optedOut = true;
+      optOuts++;
+      markStuck = false;
+      // C1: the recorder stops first (BE recorder-boot.js): the hook stops a running one and drops what it holds. The page
+      // flag reaches one still loading, and stands in for a storage write that failed.
+      try {
+        window.__lxReplayOptOut();
+      } catch (e) {}
+      try {
+        window.__lxReplayOptedOut = true;
+      } catch (e) {}
+      flushOpenSignals(); // an open rage burst or dead click ends unsent
 
       queue = [];
       queueBytes = 0;
       heldBatches = [];
+      dropEarlyErrors();
       clearFlushTimer();
       clearContextCookie();
-      forgetStorage();
-      // The one key an opted-out visitor keeps: the choice, with no id (G-12).
       try {
-        window.localStorage.setItem(OPT_OUT_KEY, '1');
+        writeIdCookie(null);
       } catch (e) {}
-      // C1: the recorder stops too (BE recorder-boot.js). The page flag reaches one still loading, and stands in for a
-      // storage write that failed; the hook stops one that is running and drops what it holds.
-      window.__lxReplayOptedOut = true;
-      if (typeof window.__lxReplayOptOut === 'function') window.__lxReplayOptOut();
+      forgetStorage();
     } catch (e) {}
   }
 
@@ -1140,19 +1267,43 @@
         window[STORED_KEYS[i][0]].removeItem(STORED_KEYS[i][1]);
       } catch (e) {}
     }
+    try {
+      var tab = window.sessionStorage;
+      var names = []; // all of them first: a removal can change the order of key()
+      for (var j = 0; j < tab.length; j++) names.push(tab.key(j));
+      names.forEach(function (name) {
+        if (RECORDER_KEY.test(name)) tab.removeItem(name);
+      });
+    } catch (e) {}
     writeDistinctId(distinctId);
+    storeItem('cookie', ID_COOKIE, anonId);
     writeSession(session);
     if (publishedSessionId) storeItem('sessionStorage', REPLAY_SID_KEY, publishedSessionId);
     if (accountId !== null) writeLocal(ACCOUNT_ID_KEY, accountId);
   }
 
+  // The errors the install stub kept for the recorder: an optIn() before it boots sends none from before.
+  function dropEarlyErrors() {
+    try {
+      window.__sq_err.e = [];
+    } catch (e) {}
+  }
+
   function optIn() {
     try {
+      // Reads the stored choice first: a page back from the Back cache may not know of it. Then what this page captured, the
+      // clicks still being measured and the errors the install stub kept are from the opt-out, and end unsent.
+      if (optedOutNow()) {
+        flushOpenSignals();
+        dropEarlyErrors();
+      }
       optedOut = false;
       try {
         window.localStorage.removeItem(OPT_OUT_KEY);
       } catch (e) {}
+      markStuck = readOptOut();
       if (!DISABLED) startStorage();
+      sendIdLink();
       // A recorder that boots from here records; one this page load already stopped stays stopped (fail closed).
       window.__lxReplayOptedOut = false;
 
@@ -1168,7 +1319,7 @@
   // that waits for the next page load.
   try {
     window.addEventListener('storage', function (e) {
-      if (e && e.key === OPT_OUT_KEY && e.newValue === '1' && !optedOut) optOut();
+      if (e && e.key === OPT_OUT_KEY && e.newValue === '1' && !optedOut) stopAll();
     });
   } catch (e) {}
 
@@ -1475,10 +1626,9 @@
     return rdct.boundedRedact(s + route, URL_MAX);
   }
 
-  // A clicked link's target ($el_href, owner decision 2026-10-26): resolved against the page; a scheme other than http(s)
-  // is the scheme only, another origin its origin only (never another site's path), the page's own origin keeps the path
-  // with no query, fragment or userinfo. Ingest re-scrubs it and is the authority (BE: src/adapters/link-target-scrub.ts):
-  // id-like segments barred, the origin only under mask_attributes strict.
+  // $el_href (owner 2026-10-26): a scheme other than http(s) sends the scheme only, another origin its origin only; the
+  // page's own origin keeps the path, never query, fragment or userinfo. Ingest re-scrubs it and is the authority (BE
+  // src/adapters/link-target-scrub.ts): id-like segments barred, the origin only under mask_attributes strict.
   function linkTarget(raw) {
     var page, target;
     try {
@@ -1596,14 +1746,6 @@
     }
   }
 
-  // $nav (sequential.autocapture.ts PageviewNav): popstate is also a forward fragment navigation, so
-  // only the Navigation API's navigationType names it; without it, 'unknown'.
-  function navFromNavigationType(type) {
-    if (type === 'traverse') return 'pop';
-    if (type === 'push' || type === 'replace') return type;
-    return 'unknown';
-  }
-
   function loadTypeOf() {
     try {
       var type = window.performance.getEntriesByType('navigation')[0].type;
@@ -1669,7 +1811,7 @@
     if (autocaptureStarted || !redactor) return;
     autocaptureStarted = true;
 
-    function capturePageview(url, nav) {
+    function capturePageview(url, nav, pop) {
       var href = url || String(window.location.href);
       var pathname;
       try {
@@ -1683,7 +1825,9 @@
         $pathname: safeUrl(pathname, redactor),
         $referrer: referrer !== undefined ? safeUrl(referrer, redactor) : undefined,
         $nav: nav,
-        $load_type: nav === 'load' ? loadTypeOf() : undefined
+        $load_type: nav === 'load' ? loadTypeOf() : undefined,
+        $nav_user: pop && typeof pop.user === 'boolean' ? pop.user : undefined,
+        $nav_dir: pop && pop.dir
       });
       if (msgRules) {
         msgView = 0;
@@ -1704,13 +1848,12 @@
     // One page key for every trigger, as sequential.autocapture.ts pageKey.
     var lastPageKey = null;
     var lastPathKey = null;
-    var lastNavigationType;
     var navigationApi = false;
 
     function checkPage(nav) {
       try {
-        lastNavigationType = undefined;
-        popKind = undefined;
+        var pop = pendingPop && (nav === 'pop' || inPopstate()) ? pendingPop : undefined;
+        popKind = pendingPop = undefined;
         var key = pageKey(String(window.location.href));
         if (key === lastPageKey) return;
         // A query-only replaceState moves both keys without a pageview (sequential.autocapture.ts checkPage).
@@ -1719,13 +1862,13 @@
         lastPageKey = key;
         lastPathKey = path;
         if (queryOnlyReplace) return;
-        capturePageview(undefined, nav);
+        capturePageview(undefined, nav, pop);
       } catch (e) {}
     }
 
     // A traversal the page's router answers with replaceState: as sequential.autocapture.ts inPopstate (F1).
     var popPending = false;
-    var popKind;
+    var popKind, pendingPop, traversing;
     function onPopCapture() {
       try {
         popPending = true;
@@ -1744,11 +1887,11 @@
       }
     }
     function hookNav(kind) {
-      return inPopstate() ? (navigationApi ? navFromNavigationType(popKind) : 'unknown') : kind;
+      return inPopstate() ? (navigationApi && popKind || 'unknown') : kind;
     }
 
     function onPopState() {
-      checkPage(navigationApi ? navFromNavigationType(popKind) : 'unknown');
+      checkPage(navigationApi && popKind || 'unknown');
       popPending = false;
     }
 
@@ -1759,10 +1902,8 @@
       var identity = DETECT_IDENTITY && raw !== undefined && (inAccountUi(matched) || namesPerson(raw));
       var noIds = closestMatching(matched, '[data-sq-private]') || (DETECT_IDENTITY && namesPerson(stableSelector(matched)));
       var selector = stableSelector(matched, noIds);
-      // $el_label (the aria-label) and $el_href (the link target, linkTarget) are element text like $el_text (owner
-      // decision 2026-10-26, soc2 rule): none under data-sq-mask/-private, in account UI, or when the text, the label or
-      // the target names the identified person; the label redacted and capped like the text. An icon button's label is
-      // often its only name.
+      // $el_label (aria-label) and $el_href (linkTarget) follow $el_text's rules (owner 2026-10-26, soc2): none when masked,
+      // in account UI, or naming the identified person; the label redacted and capped like the text.
       var label = masked ? '' : String(matched.getAttribute('aria-label') || '').replace(/\s+/g, ' ').replace(/^ | $/g, '');
       var anchor = masked ? null : closestMatching(matched, 'a[href]');
       var href = anchor ? linkTarget(anchor.getAttribute('href')) : undefined;
@@ -2119,8 +2260,28 @@
       var navigation = window.navigation;
       if (navigation && typeof navigation.addEventListener === 'function') {
         navigation.addEventListener('navigate', function (ev) {
-          lastNavigationType = ev.navigationType;
-          if (ev.navigationType !== 'replace') popKind = ev.navigationType;
+          // Keep the last non-replace label when a router replaces the history entry.
+          var type = ev.navigationType;
+          if (type !== 'traverse') {
+            if (type !== 'replace') popKind = type === 'push' ? type : 'unknown';
+            if (!traversing) pendingPop = undefined;
+            return;
+          }
+          popKind = 'pop';
+          traversing = true;
+          setTimeout(function () {
+            traversing = false;
+          }, 0);
+          pendingPop = undefined;
+          try {
+            if ('WebKitPoint' in window || !window.CSS.supports('-webkit-app-region', 'drag')) return;
+            pendingPop = { user: undefined, dir: '' };
+            var to = ev.destination.index, from = navigation.currentEntry.index;
+            if (typeof to == 'number' && typeof from == 'number' && to >= 0 && from >= 0 && to != from) {
+              pendingPop.dir = to < from ? 'back' : 'forward';
+              pendingPop.user = ev.userInitiated;
+            }
+          } catch (e) {}
         });
         navigationApi = true;
       }
@@ -2231,6 +2392,8 @@
     flush: flush
   };
 
+  var bootStarted = false; // before the queue: its optIn() starts the page
+
   // Replay the stub queue in order; an unknown method or a throwing call is skipped.
   var pending = null;
   try {
@@ -2245,9 +2408,21 @@
 
   window.sequential = api;
 
+  // Opted out by another tab: this tab's sessionStorage can still hold a session and a recording from before it.
+  if (readOptOut()) forgetStorage();
+
+  sendIdLink(); // before the queue's identify()
+
   if (pending) {
+    var lastOptOut = -1;
+    for (var o = 0; o < pending.length; o++) {
+      try {
+        if (pending[o][0] === 'optOut') lastOptOut = o;
+      } catch (e) {}
+    }
     for (var q = 0; q < pending.length; q++) {
       try {
+        optOutQueued = q < lastOptOut;
         var call = pending[q];
         var method = call && call[0];
         var fn = method && Object.prototype.hasOwnProperty.call(api, method) ? api[method] : null;
@@ -2261,12 +2436,11 @@
 
   // Runs once, and again from optIn(). An opted-out visitor sends NO config request (C1).
   // S17: autocapture waits for the config, because the redaction rules ride on it.
-  var bootStarted = false;
-
   function bootSequence() {
-    if (bootStarted || DISABLED || optedOut) return;
+    if (bootStarted || DISABLED || optOutQueued || optedOutNow()) return;
     bootStarted = true;
 
+    var era = optOuts;
     var attachUrl = null;
     try {
       attachUrl = String(window.location.href);
@@ -2277,13 +2451,16 @@
         function (config) {
           try {
             // Opted out while the request was in flight.
-            if (optedOut) return;
+            if (optedOutNow()) {
+              bootStarted = false; // a later optIn() starts the page
+              return;
+            }
             contextOn = true;
             syncContextCookie();
             if (config && config.redaction) installRedactor(config.redaction);
 
             uiMessages = config && config.ui_messages;
-            if (AUTOCAPTURE_ENABLED) startAutocapture(attachUrl);
+            if (AUTOCAPTURE_ENABLED) startAutocapture(era === optOuts ? attachUrl : null);
             bootRecorder(config);
           } catch (e) {}
         },

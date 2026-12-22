@@ -17,6 +17,10 @@ export interface InitOptions {
   identityText?: boolean;
   /** `Domain=` for the context cookie `__sq_ctx`, as `data-context-cookie-domain`. */
   contextCookieDomain?: string;
+  /** `false`: no visitor cookie `__sq_id`, so each subdomain keeps its own visitor id, as `data-cookie="off"`. */
+  cookie?: boolean;
+  /** `Domain=` for the visitor cookie `__sq_id`, as `data-cookie-domain`. Default: the site's registrable domain. */
+  cookieDomain?: string;
 }
 
 export interface Sequential {
