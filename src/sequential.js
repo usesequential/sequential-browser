@@ -180,7 +180,7 @@
 
   // Sent once per request, as in sequential.core.ts.
   var SDK_LIB = 'sequential-js';
-  var SDK_VERSION = '1.2.5';
+  var SDK_VERSION = '1.2.6';
 
   // The backend's build-identity rule (BE src/adapters/release.ts), as in sequential.core.ts.
   var RELEASE_PATTERN = /^[\x20-\x7E]{1,64}$/;
@@ -392,8 +392,12 @@
   var UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f-]{21}$/;
   var idDomain;
 
+  function idTime(id) {
+    return parseInt(id.slice(0, 8) + id.slice(9, 13), 16);
+  }
+
   function idLeft(id) {
-    return parseInt(id.slice(0, 8) + id.slice(9, 13), 16) + 395 * 864e5 - Date.now();
+    return idTime(id) + 395 * 864e5 - Date.now();
   }
 
   function liveId(id) {
@@ -547,9 +551,14 @@
     accountId = null;
   }
 
+  // '1', or the '2' that a second optOut() writes for a moment
+  function isOptOut(value) {
+    return value === '1' || value === '2';
+  }
+
   function readOptOut() {
     try {
-      return window.localStorage.getItem(OPT_OUT_KEY) === '1';
+      return isOptOut(window.localStorage.getItem(OPT_OUT_KEY));
     } catch (e) {
       return false;
     }
@@ -605,6 +614,7 @@
   }
 
   var optedOut = readOptOut() || OPT_OUT_ATTRIBUTE;
+  var optOutAt = 0; // when this page was free again after an optOut(); NaN: not yet
   var optOuts = 0; // a batch sent before an optOut() is never sent again, not even after an optIn()
   var markStuck = false; // optIn() could not delete the stored choice: do not read it again on this page
   var optOutQueued = false; // the install stub's queue still holds an optOut(): send nothing before it
@@ -1309,7 +1319,15 @@
       memoryIdentifyHash = null;
       writeLocal(ACCOUNT_ID_KEY, null);
       writeLocal(ACCOUNT_HASH_KEY, null);
-      anonId = distinctId = uuidv7(Date.now());
+      // The newer id wins on a sibling host, and on the next page if the browser ends below. So if the clock went back and the
+      // cookie's id is ahead of it by less than a day, the new one is later than that id, by a random time. The time is a share of
+      // what is left of the day (up to a minute), so many calls in a row do not get over it.
+      var now = Date.now();
+      try {
+        var seen = idTime(String(getCookie(ID_COOKIE)));
+        if (seen > now && seen < now + 864e5) now = seen + 1 + (Math.random() * (now + 864e5 - seen)) / 1440;
+      } catch (e) {}
+      anonId = distinctId = uuidv7(now);
       writeDistinctId(distinctId);
       // If the browser ends below, the next page must not link the visitor of the cookie (another tab's) to the new one: it
       // counts as claimed.
@@ -1351,7 +1369,15 @@
       // The one key an opted-out visitor keeps: the choice, with no id (G-12). Before the ids go: the browser can end between
       // two writes, and the next page then finishes this.
       try {
-        if (store) window.localStorage.setItem(OPT_OUT_KEY, '1');
+        if (store) {
+          // Another value first, so that the write is always a change. '2' is an opt-out too (readOptOut).
+          if (readOptOut()) window.localStorage.setItem(OPT_OUT_KEY, '2');
+          window.localStorage.setItem(OPT_OUT_KEY, '1');
+          optOutAt = NaN; // until the page is free again
+          setTimeout(function () {
+            optOutAt = Date.now();
+          }, 0);
+        }
       } catch (e) {}
       flushOpenSignals(); // an open rage burst or dead click ends unsent
 
@@ -1427,14 +1453,20 @@
     } catch (e) {}
   }
 
-  // Another tab's optOut() (__sq_opt set to '1') opts this tab out at once;
+  // Another tab's optOut() (__sq_opt is set) opts this tab out at once;
   // it writes back none of the ids that tab deleted.
   // Another tab's optIn() or localStorage.clear()
   // does not opt this tab in:
   // that waits for the next page load.
+  // An optIn() there in the same moment as an optOut() here: which was first is not known, so the opt-out is stored again.
   try {
     window.addEventListener('storage', function (e) {
-      if (e && e.key === OPT_OUT_KEY && e.newValue === '1' && !optedOut) stopAll();
+      if (!e || e.key !== OPT_OUT_KEY) return;
+      try {
+        if (isOptOut(e.newValue)) {
+          if (!optedOut) stopAll();
+        } else if (optedOut && !e.newValue && !(Math.abs(Date.now() - optOutAt) >= 50)) window.localStorage.setItem(OPT_OUT_KEY, '1');
+      } catch (err) {}
     });
   } catch (e) {}
 
@@ -2693,7 +2725,13 @@
   // Opted out by another tab: this tab's sessionStorage can still hold a session and a recording from before it.
   // An id still stored: the browser ended inside that optOut(), after the choice. So this page finishes it, cookies too.
   // Not on every load: a sibling host that is not opted out shares the visitor cookie.
-  if (readOptOut()) readDistinctId() ? stopAll() : forgetStorage();
+  if (readOptOut()) {
+    try {
+      // The browser ended inside an optOut(): the recorder knows only '1'.
+      if (window.localStorage.getItem(OPT_OUT_KEY) === '2') window.localStorage.setItem(OPT_OUT_KEY, '1');
+    } catch (e) {}
+    readDistinctId() ? stopAll() : forgetStorage();
+  }
 
   sendIdLink(); // before the queue's identify()
 

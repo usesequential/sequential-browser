@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.2.6
+
+**An `optOut()` could be lost when your site was open in two tabs. Version 1.2.6 closes this for a visitor who changes from one tab to the other.** The visitor had opted out before, one tab had just called `optIn()`, and then the other tab called `optOut()`. Events could go on being sent, and after a reload recordings could start again too. We saw this in 1.0.7, 1.2.2, 1.2.4 and 1.2.5, and did not test the other versions. So please update, if you install the SDK from npm. With the script tag, you get the new version without a change.
+
+- An `optOut()` is now stored and reaches the other open tabs in this case too. It holds until the next `optIn()`. For what is left, see "Not solved yet".
+- If another tab calls `optIn()` while the page that called `optOut()` is still busy, or less than about 50 ms after that, the opt-out usually wins, even if the opt-in came last.
+- If your site calls `optOut()` on every page load and `optIn()` right after it, and several tabs load at the same moment, the visitor can stay opted out. Call `optOut()` only when the visitor says no. To start opted out, use `data-opt-out` on the script tag, or `optOut: true` with the npm package.
+
+**Visits could be shown under the wrong person after `reset()`, when the clock of the device had been ahead and was then corrected.** This is fixed, if the clock was ahead by less than a day. It could happen in three ways:
+
+- **The browser closes or crashes early in `reset()`:** the visits after it went to the person who was signed in before. New in 1.2.5.
+- **The browser closes or crashes a moment later in `reset()`:** a visit of that earlier person, from before they signed in, could also be shown under the next person who signs in. New in 1.2.5.
+- **Your site runs on several subdomains:** after a complete `reset()`, the visits of the next person on another subdomain, before they signed in, could go to the person before. This lasted until the clock had passed the old, wrong time. 1.2.4 does this too.
+
+Not solved yet:
+
+- If a script, such as a consent tool, calls `optIn()` in one tab and `optOut()` in another within about a millisecond, and the page that called `optOut()` gets busy right after it, the opt-out can still be lost after a reload, as with 1.2.5.
+- If your page cancels all its timers right after `optOut()`, an `optIn()` in another tab is undone, as long as this page stays open without a reload and does not call `optIn()` itself.
+- If your own consent tool runs in several tabs and calls `optIn()` after the visitor's last "no", for example because it lost that "no" itself, the SDK cannot tell this call from a real opt-in, and it opts the visitor in.
+- If the browser closes or crashes in the middle of an `optOut()` that repeats an earlier one, a next page with an older version of the SDK, or with the recorder's own script tag before the SDK, can miss the opt-out. So use 1.2.6 on all pages of your site.
+- On pages with only the recorder tag, `sequentialReplay.optOut()` does not have this repair yet.
+- If the clock was ahead by a day or more, all three cases of `reset()` can still happen, as with 1.2.5.
+- If your site is open in several tabs or runs on several subdomains, and the browser closes or crashes in the middle of `reset()`, a visit can still be shown under the wrong person, or stay without a person. If the clock was corrected too, this can happen after some orders of calls where it did not with 1.2.5.
+- The other points under 1.2.5 and 1.2.4 still apply.
+
+Also:
+
+- The `localStorage` key `__sq_opt` can now hold `2` for a moment. It means the same as `1`: the visitor has opted out. If your own code reads this key, treat both as an opt-out.
+- If you have to go back, use 1.2.5. Both faults above are then back.
+
 ## 1.2.5
 
 When the browser closes or crashes in the middle of a call, or while a page loads, more visits are now shown under the right person:
