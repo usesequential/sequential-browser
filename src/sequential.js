@@ -180,7 +180,7 @@
 
   // Sent once per request, as in sequential.core.ts.
   var SDK_LIB = 'sequential-js';
-  var SDK_VERSION = '1.2.4';
+  var SDK_VERSION = '1.2.5';
 
   // The backend's build-identity rule (BE src/adapters/release.ts), as in sequential.core.ts.
   var RELEASE_PATTERN = /^[\x20-\x7E]{1,64}$/;
@@ -306,19 +306,26 @@
     try {
       if (area === 'cookie') return writeIdCookie(value);
       if (value === null) window[area].removeItem(key);
-      else window[area].setItem(key, value);
+      else window[area].setItem(key, key === '__sq_ith' ? keepNamed(value) : value);
       return true;
     } catch (e) {
-      return false;
+      // Almost full: the mark as 1.2.4 wrote it, without names. It is shorter, and any id beside it is read as a person's.
+      return key === '__sq_ith' && /\./.test(value) && storeItem(area, key, value.replace(/^.*\./, '').replace('--', '-'));
     }
+  }
+
+  // A new mark goes before the new id. Until then the stored id, if it is a person's UUIDv7, still needs its name in the mark.
+  function keepNamed(mark) {
+    var id = readDistinctId();
+    return id && /\./.test(mark) && UUID_V7.test(id) && hasMark(id) && !names(mark, id) ? fnv(id).toString(16) + ',' + mark : mark;
   }
 
   function startStorage() {
     storageOn = true;
     var writes = held;
     held = {};
-    // The keys wait in the order of their first write. The mark goes before a person's id, and its removal after the new id
-    // and cookie, as in identify() and reset(): the browser can end between two writes.
+    // The keys wait in the order of their first write. The browser can end between two writes, so the mark goes before a
+    // person's id, as in identify(), and every removal last. Unlike here, reset() deletes the mark before the cookie.
     var last = [];
     ['__sq_ith', '__sq_clm'].forEach(function (key) {
       var w = writes['localStorage:' + key];
@@ -527,6 +534,9 @@
     return fnv(JSON.stringify([id, pairs])).toString(16);
   }
 
+  // '<fnv of the id it belongs to>.<hash of the last identify(), or 0>', and '-' at the end when the anonymous id is somebody
+  // else's ('--': and its claim was only kept, see keepClaim). It can name two ids, 'a,b.hash' (keepNamed). Up to 1.2.4 it
+  // named none: it belongs to the id that is stored.
   var IDENTIFY_HASH_KEY = '__sq_ith';
   var memoryIdentifyHash = null;
   var accountId = null;
@@ -615,6 +625,7 @@
   var anonOwner = null;
   var claimHeld = false; // this page kept the claim although the current person could still send the link again
   var idLink = null;
+  var foundMark = null; // a mark beside an anonymous id when the page loads: only the person whom it names may claim the id
 
   try {
     distinctId = readDistinctId();
@@ -622,17 +633,27 @@
     try {
       cookieId = (ID_COOKIE_ON && liveId(getCookie(ID_COOKIE))) || null;
     } catch (e) {}
-    if (!distinctId || (UUID_V7.test(distinctId) && readLocal(IDENTIFY_HASH_KEY, null) == null)) {
+    if (!distinctId || (UUID_V7.test(distinctId) && !hasMark(distinctId))) {
       // The newer id wins (UUIDv7s sort by time; a tie breaks alike on every host); the older is linked onto it.
       var own = liveId(distinctId);
       var older = own && cookieId && own !== cookieId && (own < cookieId ? own : cookieId);
-      if (older) idLink = ['$sq_alias', { $prev_anon_id: older }];
+      // Not a claimed one: it has a person already, whose visits would go to the next one (a reset() that was cut).
+      // Nor when a mark stands beside an anonymous id: the visitor belongs to the person whom the mark names.
+      foundMark = readLocal(IDENTIFY_HASH_KEY, null);
+      if (foundMark == null && older && String(readLocal(CLAIM_KEY, null)).slice(0, 36) !== older) idLink = ['$sq_alias', { $prev_anon_id: older }];
       anonId = older && older === cookieId ? own : cookieId || own || uuidv7(Date.now());
+      // The mark is about the visitor that it was found with, not about one that has replaced it (a reset() on a sibling host).
+      // A reset() here that was cut had still to delete it.
+      if (older && anonId === own) writeLocal(IDENTIFY_HASH_KEY, null);
+      if (older) foundMark = null;
+      if (foundMark != null) anonOwner = '';
       if (anonId !== distinctId) writeDistinctId((distinctId = anonId));
     } else {
       // No cookie: the id this host claimed.
-      anonId = cookieId || liveId(readLocal(CLAIM_KEY, null)) || uuidv7(Date.now());
+      // '--' in the mark: the claim was only kept. The claim itself stays readable for 1.2.3 (1.2.4 wrote the '-' there).
       var claimed = readLocal(CLAIM_KEY, null);
+      claimHeld = /--$/.test(readLocal(IDENTIFY_HASH_KEY, null));
+      anonId = cookieId || (!claimHeld && liveId(claimed)) || uuidv7(Date.now());
       // '-': somebody else's, never brought back as the id.
       if (claimed === anonId + '-') anonOwner = '';
       else if (claimed === anonId) anonOwner = /[\da-f]$/.test(readLocal(IDENTIFY_HASH_KEY, null)) ? distinctId : '';
@@ -1148,9 +1169,26 @@
     } catch (e) {}
   }
 
+  // A mark of another id does not count: the browser can end between the mark and the id, also beside an id that another tab
+  // stored. Only for a page load: identify() heeds every mark, which then is another tab's person.
+  function hasMark(id) {
+    var mark = readLocal(IDENTIFY_HASH_KEY, null);
+    return mark != null && (mark.indexOf('.') < 0 || names(mark, id));
+  }
+
+  function names(mark, id) {
+    return mark.split('.')[0].split(',').indexOf(fnv(id).toString(16)) >= 0;
+  }
+
+  function writeMark(hash, held) {
+    writeLocal(IDENTIFY_HASH_KEY, fnv(distinctId).toString(16) + '.' + hash + (held ? (claimHeld ? '--' : '-') : ''));
+  }
+
   function writeIdentifyHash(hash) {
     memoryIdentifyHash = hash;
-    writeLocal(IDENTIFY_HASH_KEY, anonOwner === null || anonOwner === distinctId ? hash : hash + '-');
+    var others = anonOwner !== null && anonOwner !== distinctId;
+    if (others && readLocal(CLAIM_KEY, null) !== anonId) claimHeld = true;
+    writeMark(hash, others);
   }
 
   function identify(newDistinctId, props) {
@@ -1163,45 +1201,60 @@
       // __sq_ith is written on every identify, with no traits too: a stored one says the stored id is a person's.
       var hash = identifyHash(newDistinctId, hasTraits ? props : {});
       var stored = readLocal(IDENTIFY_HASH_KEY, memoryIdentifyHash);
-      // '0' or '0-' (forgetStorage) is for the next page only: this one knows whose its id is.
-      if (stored) stored = /^0-?$/.test(stored) ? null : stored.replace('-', '');
+      if (stored) stored = stored.replace(/^.*\.|-+$/g, '');
+      // '0' (forgetStorage) is for the next page only: this one knows whose its id is.
+      if (stored === '0') stored = null;
       if (previous === newDistinctId) {
         // Same person again (a reload): changed traits still go out; the same traits, or none, send nothing. None
         // keeps the stored hash, and writes one only where there is none (an id identified before ith was always set).
         if (hasTraits ? hash === stored : stored !== null && stored !== undefined) return;
-        writeIdentifyHash(hash);
+        // Another tab has called reset(): the stored id is a new visitor, and the mark says that it is not this person's.
+        if (readLocal(DISTINCT_ID_KEY, distinctId) === distinctId) writeIdentifyHash(hash);
+        else writeMark((memoryIdentifyHash = hash), true);
         if (hasTraits) captureInternal('$identify', assign({}, props));
         return;
       }
+      // A found mark with '-' names somebody who came after the visitor's own person.
+      var claims =
+        previous === anonId &&
+        (foundMark ? names(foundMark, newDistinctId) && !/-$/.test(foundMark) : stored === null || stored === undefined);
       distinctId = newDistinctId;
 
       var merged = assign({}, props);
       // Only this page's own anonymous id is claimed. Any other previous id is a person's, also when the mark (__sq_ith)
       // is gone: an optOut() deletes it, and so does another tab.
-      if ((stored === null || stored === undefined) && previous === anonId) {
+      if (claims) {
         contextDistinctId = previous;
         merged.$anon_distinct_id = previous;
-        writeLocal(CLAIM_KEY, previous);
         anonOwner = newDistinctId;
       } else {
         // Another person on this browser (no reset): the previous id is a person, not an anonymous visitor, so it is
         // no claim. Sent as one, it moved that person's history to this one (the People duplicate, 2026-10-23).
         contextDistinctId = newDistinctId;
       }
-      writeIdentifyHash(hash);
+      writeIdentifyHash(hash); // before the claim: it says whose visitor this is if the browser ends here
+      if (claims) writeLocal(CLAIM_KEY, previous);
+      // The claim is held before the id changes and let go after it: the browser can end in between, and a page that finds
+      // no claim links the anonymous id to the person it finds.
+      var holds = anonOwner !== newDistinctId;
+      if (holds) keepClaim();
       writeDistinctId(newDistinctId); // after its mark, as in forgetStorage
       captureInternal('$identify', merged);
-      keepClaim();
+      if (!holds) keepClaim();
     } catch (e) {}
   }
 
   // After an optOut() the claim is gone and the next page links anonId to the person it finds: right for its owner, whose
   // link the opt-out may have dropped, and wrong for anybody else. Not when another tab has replaced the cookie.
   function keepClaim() {
-    if (anonOwner === null || getCookie(ID_COOKIE) !== anonId) return;
+    try {
+      if (anonOwner === null || getCookie(ID_COOKIE) !== anonId) return;
+    } catch (e) {
+      return; // cookies throw: identify() goes on
+    }
     if (anonOwner !== distinctId && readLocal(CLAIM_KEY, null) !== anonId) {
       claimHeld = true;
-      writeLocal(CLAIM_KEY, anonId + '-');
+      writeLocal(CLAIM_KEY, anonId);
     } else if (anonOwner === distinctId && claimHeld) {
       claimHeld = false;
       writeLocal(CLAIM_KEY, null);
@@ -1258,10 +1311,16 @@
       writeLocal(ACCOUNT_HASH_KEY, null);
       anonId = distinctId = uuidv7(Date.now());
       writeDistinctId(distinctId);
+      // If the browser ends below, the next page must not link the visitor of the cookie (another tab's) to the new one: it
+      // counts as claimed.
+      try {
+        var last = getCookie(ID_COOKIE);
+        if (readLocal(IDENTIFY_HASH_KEY, null) !== null && readLocal(CLAIM_KEY, null) !== last) writeLocal(CLAIM_KEY, last);
+      } catch (e) {}
+      writeLocal(IDENTIFY_HASH_KEY, null); // before the cookie: beside the new id and its cookie it would look like a claim
       storeItem('cookie', ID_COOKIE, anonId);
-      writeLocal(IDENTIFY_HASH_KEY, null);
       writeLocal(CLAIM_KEY, null);
-      idLink = anonOwner = null;
+      idLink = anonOwner = foundMark = null;
       claimHeld = false;
       session = startNewSession(Date.now());
       clearContextCookie();
@@ -1327,10 +1386,10 @@
       });
     } catch (e) {}
     claimHeld = anonOwner !== null && anonOwner !== distinctId;
-    if (claimHeld) writeLocal(CLAIM_KEY, anonId + '-');
+    if (claimHeld) writeLocal(CLAIM_KEY, anonId);
     // The id stays a person's: without a mark the next page takes a UUIDv7 for an anonymous id. So the mark is written
     // first: the browser can end between two writes.
-    if (distinctId !== anonId) writeLocal(IDENTIFY_HASH_KEY, claimHeld ? '0-' : '0');
+    if (distinctId !== anonId) writeMark('0', claimHeld);
     writeDistinctId(distinctId);
     storeItem('cookie', ID_COOKIE, anonId);
     writeSession(session);
@@ -1354,9 +1413,6 @@
         dropEarlyErrors();
       }
       optedOut = false;
-      // The anonymous id written back now does not get the mark of a person whom another tab wrote back before it.
-      if (held['localStorage:' + DISTINCT_ID_KEY] && distinctId === anonId && /^0-?$/.test(readLocal(IDENTIFY_HASH_KEY, '')))
-        writeLocal(IDENTIFY_HASH_KEY, null);
       if (!DISABLED) startStorage();
       try {
         window.localStorage.removeItem(OPT_OUT_KEY);
@@ -1767,6 +1823,16 @@
   var autocaptureStarted = false;
   var MSG_SEL = '[role=alert], [role=status], [aria-live=assertive], [aria-live=polite], [aria-invalid=true]';
   var MSG_STYLED = /(^|[-_\s])(error|danger|invalid|alert|warning)([-_\s]|$)/i;
+  // An error word in a class (err, errorText, fieldError, is-invalid), and what only looks like one (no-error, error-free).
+  var MSG_ERR = /(^|[^a-z])([Ee]rr(or)?s?(msg|message|text|list)?|[Ii]nvalid|[Dd]anger|[Ff]ail(ed|ure)?)(?![a-z])|[a-z](Err(or)?s?|Invalid)(?![a-z])/;
+  var MSG_NO_ERR = /(no|without)[-_]err\w*|err\w*[-_]free/gi;
+  var MSG_INNER = MSG_SEL + ', [class*=err i], [class*=invalid i], [class*=danger i], [class*=fail i]';
+  var MSG_FIELD = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=image]):not([type=reset]):not([type=range]), select, textarea, [role=combobox], [role=textbox]';
+  // Wording that is a refusal by itself, without an error class: a short text right by a field.
+  var MSG_PLAIN = /^(already_exists|required|invalid_format)$/;
+  // What a person presses is never the message, whatever its class (a failed row of a list).
+  var MSG_PRESSED = 'button, a, option, [role=option], [role=button], [role=tab]';
+  var MSG_NO_TEXT = ', label, legend, li, nav, td, th, h1, h2, h3, ' + MSG_PRESSED;
   var MSG_CLASSES = /^(sign_in_again|already_exists|required|invalid_format|not_allowed|not_found|network|try_again|limit_reached|payment)$/;
   // A control, or anything inside an editable region: what the visitor types, never read as a message.
   var MSG_TYPED = 'input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role=textbox], [role=searchbox], [role=combobox], .ace_editor, .monaco-editor, .CodeMirror';
@@ -1899,6 +1965,7 @@
             msgExamined = typeof WeakMap === 'function' ? new WeakMap() : null;
             var list = document.querySelectorAll(MSG_SEL);
             for (var i = 0; i < list.length && msgBudget > 0; i++) msgFound(list[i], nav === 'load' ? 'load' : 'route');
+            msgFlush(true);
           } catch (e) {}
         }, 1500);
       }
@@ -2005,6 +2072,8 @@
         if (ev.isTrusted === false && !(gestureEl && now() - gestureAt < 1000 && target.contains(gestureEl))) return;
         gestureEl = null;
         openMsg('click');
+        msgButton = msgRules && closestMatching(target, 'button, input');
+        if (msgButton && !/^(submit|image)$/.test(msgButton.type)) msgButton = null;
         var matched = closestMatching(target, INTERACTIVE_SELECTOR);
         if (!matched) return;
         var props = elementProps(matched);
@@ -2058,18 +2127,31 @@
 
     function onMutations(records) {
       var own = true;
-      if (now() < msgUntil) {
-        for (var j = 0; j < records.length && j < 100 && msgBudget > 0; j++) {
-          var r = records[j];
-          msgFound(r.target.nodeType === 1 ? r.target : r.target.parentNode, msgAfter);
-          for (var k = 0; k < r.addedNodes.length; k++) {
-            var n = r.addedNodes[k];
-            if (n.nodeType !== 1) continue;
-            msgFound(n, msgAfter);
-            var inner = n.querySelectorAll(MSG_SEL);
-            for (var m = 0; m < inner.length && m < 20 && msgBudget > 0; m++) msgFound(inner[m], msgAfter);
+      if (msgRules && now() < msgUntil) {
+        try {
+          for (var j = 0, looked = 0; j < records.length && looked < 100 && msgBudget > 0; j++) {
+            var r = records[j];
+            // Something that moves all the time (a loading animation) must not use up the budget before the refusal comes:
+            // its style is looked at twice (hidden, then shown), no more.
+            if (msgMoved && r.attributeName === 'style') {
+              var times = (msgMoved.get(r.target) || 0) + 1;
+              msgMoved.set(r.target, times);
+              if (times > 2) continue;
+            }
+            looked++;
+            var plain = msgPlain(r);
+            // aria-invalid written again with the same value is nothing new.
+            if (r.attributeName !== 'aria-invalid' || r.oldValue !== 'true') msgFound(plain || (r.target.nodeType === 1 ? r.target : r.target.parentNode), msgAfter, plain, r);
+            if (/^(class|style|hidden)$/.test(r.attributeName) && r.target !== document.body && r.target !== document.documentElement) msgInside(r.target, 1);
+            for (var k = 0; k < r.addedNodes.length; k++) {
+              var n = r.addedNodes[k];
+              if (n.nodeType !== 1) continue;
+              msgFound(n, msgAfter);
+              if (k < 20) msgInside(n);
+            }
           }
-        }
+        } catch (e) {}
+        msgFlush();
       }
       if (!rage && !dead) return syncObserver();
       for (var i = 0; i < records.length; i++) {
@@ -2195,14 +2277,29 @@
     var msgBudget = 0;
     var msgExamined = null;
     var msgScanTimer;
+    var msgOpened = -1e9; // when the person's last action began: Enter, the click it makes and the submit are one
+    var msgError = null; // the refusal found, not sent yet
+    var msgErrorSent = false; // one action, one refusal
+    var msgButton = null;
+    var msgShown = typeof WeakMap === 'function' ? new WeakMap() : null;
+    var msgMany = false; // more messages on the page than were looked at
+    var msgMoved = null; // how often an element's style changed in this window
 
     // 3 s after a click, a submit or an Enter, what appears is read.
     function openMsg(after) {
       if (!msgRules) return;
-      msgUntil = now() + 3000;
+      if (now() - msgOpened > 300) {
+        msgErrorSent = false;
+        try {
+          msgBefore();
+        } catch (e) {}
+      }
+      msgOpened = now();
+      msgUntil = msgOpened + 3000;
       msgAfter = after;
       msgBudget = 300;
       msgExamined = typeof WeakMap === 'function' ? new WeakMap() : null;
+      msgMoved = msgExamined && new WeakMap();
       syncObserver();
       setTimeout(syncObserver, 3001);
     }
@@ -2213,13 +2310,138 @@
       return DETECT_IDENTITY && namesPerson(sel) ? stableSelector(el, true) : sel;
     }
 
-    function msgFound(el, after) {
+    function msgIsError(el) {
+      return MSG_ERR.test(String(el.getAttribute('class') || '').replace(MSG_NO_ERR, ''));
+    }
+
+    // A field among the nearest siblings of el or of its two nearest ancestors. No layout is read.
+    function msgByField(el) {
+      for (var up = 0; el && el.nodeType === 1 && el !== document.body && up < 3; up++, el = el.parentNode) {
+        for (var dir = 0; dir < 2; dir++) {
+          for (var s = el, k = 0; k < 4 && (s = dir ? s.nextElementSibling : s.previousElementSibling); k++) {
+            if (matchesSelector(s, MSG_FIELD) || s.querySelector(MSG_FIELD)) return true;
+          }
+        }
+      }
+      return false;
+    }
+
+    // The element of a record that filled an empty place, or that added one element holding only text, when its words are a
+    // refusal and it stands right by a field.
+    function msgPlain(r) {
+      var n = r.addedNodes[0];
+      if (!n || r.addedNodes.length > 1 || r.removedNodes.length) return;
+      var el = n.nodeType === 3 ? r.target : n;
+      if (el.nodeType !== 1 || el.childElementCount || isMasked(el) || closestMatching(el, MSG_TYPED + MSG_NO_TEXT)) return;
+      var text = (el.textContent || '').slice(0, 121);
+      if (!text || text.length > 120 || !msgByField(el)) return;
+      for (var i = 0; i < msgRules.length; i++) if (msgRules[i][1].test(text)) return MSG_PLAIN.test(msgRules[i][0]) ? el : undefined;
+    }
+
+    // What is inside a part that was added, or (shown) that a class or style change may have made visible: there, only what
+    // was hidden before.
+    function msgInside(n, shown) {
+      var inner = n.querySelectorAll(MSG_INNER);
+      for (var i = 0; i < inner.length && i < 20 && msgBudget > 0; i++) {
+        if (!shown || !msgStood(inner[i])) msgFound(inner[i], msgAfter);
+      }
+    }
+
+    // Whether el stood on the page, seen, before this change. One that is hidden now is noted as hidden: shown again (the
+    // second try), it counts. Past the 50 that msgBefore looks at, nothing is known: it counts.
+    function msgStood(el) {
+      if (!msgShown) return false;
+      var was = msgShown.get(el);
+      if (was && msgBudget-- > 0 && unseen(el, 1)) msgShown.set(el, false);
+      return was === undefined ? !msgMany : was;
+    }
+
+    // What stands on the page when an action begins, and whether it is seen: a class or a style that changes later on an
+    // error that was already there (a focus, an open menu) is no new refusal. At most 50 are looked at.
+    function msgBefore() {
+      if (!msgShown) return;
+      var list = document.querySelectorAll(MSG_INNER);
+      msgMany = list.length > 300;
+      for (var i = 0, n = 0; i < list.length && i < 300; i++) {
+        if (!matchesSelector(list[i], MSG_SEL) && !msgIsError(list[i])) continue;
+        if (n++ >= 50) {
+          msgMany = true;
+          return;
+        }
+        msgShown.set(list[i], !unseen(list[i], 1));
+      }
+    }
+
+    function msgStyled(cls) {
+      return MSG_STYLED.test(cls) || MSG_ERR.test(cls.replace(MSG_NO_ERR, ''));
+    }
+
+    function msgProps(kind, tone, cl, near, after, len) {
+      return {
+        $msg_kind: kind,
+        $msg_tone: tone,
+        $msg_class: cl,
+        $msg_near: cap(near, EL_SELECTOR_MAX),
+        $msg_after: after,
+        $msg_len: len <= 40 ? 'short' : len <= 160 ? 'medium' : 'long'
+      };
+    }
+
+    // The same kind, place and class within 10 s.
+    function msgRecent(props) {
+      var key = props.$msg_kind + ' ' + props.$msg_near + ' ' + props.$msg_class;
+      if (msgSeen[key] > now() - 10000) return true;
+      msgSeen[key] = now();
+    }
+
+    // One action, one refusal: the first batch of changes that holds one is sent, by its best-known class.
+    function msgRefused(props) {
+      if (!msgError || msgError.$msg_class === 'other') msgError = props;
+    }
+
+    // Also for the scan after a load or a route change: while an action's window is open, its refusal is the only one.
+    function msgFlush(scan) {
+      var props = msgError;
+      msgError = null;
+      if (!props || (msgErrorSent && now() < msgUntil)) return;
+      if (!scan) msgErrorSent = true; // an old error that the scan finds does not take the place of the action's own
+      msgSend(props);
+    }
+
+    // 10 per page view, 30 per minute; past either, one 'capped'.
+    function msgSend(props) {
+      var t = now();
+      while (msgTimes.length && msgTimes[0] <= t - 60000) msgTimes.shift();
+      if (msgView >= 10 || msgTimes.length >= 30) {
+        if (msgCapped) return;
+        msgCapped = true;
+        props.$msg_class = 'capped';
+      }
+      msgView++;
+      msgTimes.push(t);
+      captureInternal('$ui_message', props);
+    }
+
+    // The browser's own refusal: a field it marks as invalid when the person used the submit button (or Enter, which clicks it).
+    function onInvalid(ev) {
+      try {
+        var f = ev.target;
+        if (!msgRules || now() - msgOpened > 100 || !f.form || f.form.noValidate || !msgButton || msgButton.form !== f.form || isMasked(f)) return;
+        msgRefused(msgProps('field_error', 'error', f.validity && f.validity.valueMissing ? 'required' : 'invalid_format', msgNear(f.form), msgAfter, 0));
+        msgFlush();
+      } catch (e) {}
+    }
+
+    function msgFound(el, after, plain, r) {
       try {
         if (!msgRules || !el || el.nodeType !== 1 || msgBudget-- <= 0) return;
-        var m = closestMatching(el, MSG_SEL);
-        if (!m && MSG_STYLED.test(el.getAttribute('class') || '') && closestMatching(el, 'form')) m = el;
+        var m = closestMatching(el, MSG_SEL) || (plain ? el : null);
+        if (!m && msgStyled(el.getAttribute('class') || '') && !closestMatching(el, MSG_PRESSED) && (closestMatching(el, 'form') || (msgIsError(el) && msgByField(el)))) m = el;
         if (!m || isMasked(m) || m.isContentEditable || document.designMode === 'on') return;
         var cls = String(m.getAttribute('class') || '');
+        // A changed class, style or other attribute: only what was hidden before, or what the class marks only now.
+        var name = r && r.attributeName;
+        if (name && !/^(aria-invalid|aria-live|role)$/.test(name) && !(name === 'class' && m === el && msgStyled(cls) && !msgStyled(r.oldValue || '')) && msgStood(m)) return;
         var role = m.getAttribute('role');
         var live = m.getAttribute('aria-live');
         var invalid = m.getAttribute('aria-invalid') === 'true';
@@ -2227,6 +2449,10 @@
         if (!invalid && closestMatching(m, MSG_TYPED)) return;
         var kind = invalid ? 'field_error' : role === 'alert' || live === 'assertive' ? 'alert' : role === 'status' || live === 'polite' ? 'status' : 'field_error';
         var shown = invalid ? document.getElementById((m.getAttribute('aria-errormessage') || m.getAttribute('aria-describedby') || '').split(' ')[0]) : m;
+        // Marked invalid just now, with no message of its own: the fact alone.
+        if (invalid && !shown && name === 'aria-invalid' && !unseen(m, 1)) {
+          msgRefused(msgProps(kind, 'error', 'other', msgNear(closestMatching(m, 'form') || m, !closestMatching(m, 'form')), after, 0));
+        }
         if (!shown || isMasked(shown) || shown.isContentEditable || closestMatching(shown, MSG_TYPED) || shown.querySelector('[data-sq-mask], [data-sq-private]')) return;
         // The bounded walk of click text: no textarea/select content, no editable or masked part; cut before any rewrite.
         var text = subtreeText(shown, MSG_TYPED).slice(0, 500).replace(/\s+/g, ' ').replace(/^ | $/g, '').toLowerCase();
@@ -2234,7 +2460,12 @@
         if (!text || (msgExamined && msgExamined.get(m) === text)) return;
         if (msgExamined) msgExamined.set(m, text);
         // Only now, for a candidate with new text: is the region itself seen (its ancestors' styles, once per new text)?
-        if (unseen(shown, 1)) return;
+        var hidden = unseen(shown, 1);
+        if (msgShown) msgShown.set(m, !hidden);
+        if (hidden) {
+          if (msgExamined) msgExamined.delete(m); // read again when it is shown
+          return;
+        }
         var cl = 'other';
         var t0 = now();
         for (var i = 0; i < msgRules.length; i++) {
@@ -2246,29 +2477,20 @@
         // A pattern this slow on this page: no detector for the rest of the page.
         if (now() - t0 > 5) msgRules = null;
         if (!MSG_CLASSES.test(cl)) cl = 'other';
+        // An alert is an error only with a sign of one, a class word or a known refusal: many pages announce good news as an alert.
+        var tone = msgIsError(m) || (kind !== 'field_error' && /error|danger|invalid/i.test(cls.replace(MSG_NO_ERR, '')))
+          ? 'error'
+          : /warn/i.test(cls)
+            ? 'warning'
+            : /success/i.test(cls)
+              ? 'success'
+              : invalid || plain || (kind !== 'status' && cl !== 'other' && (cl !== 'payment' || /declin|fail|expired|insufficient|n't|not /.test(text)))
+                ? 'error'
+                : 'info';
         var near = closestMatching(m, 'form') || (invalid ? m : closestMatching(m, 'dialog, section, main') || m);
-        var props = {
-          $msg_kind: kind,
-          $msg_tone: /error|danger|invalid/i.test(cls) ? 'error' : /warn/i.test(cls) ? 'warning' : /success/i.test(cls) ? 'success' : kind === 'status' ? 'info' : 'error',
-          $msg_class: cl,
-          $msg_near: cap(msgNear(near, near === m), EL_SELECTOR_MAX),
-          $msg_after: after,
-          $msg_len: text.length <= 40 ? 'short' : text.length <= 160 ? 'medium' : 'long'
-        };
-        var t = now();
-        var key = kind + ' ' + props.$msg_near + ' ' + cl;
-        if (msgSeen[key] > t - 10000) return;
-        msgSeen[key] = t;
-        while (msgTimes.length && msgTimes[0] <= t - 60000) msgTimes.shift();
-        // 10 per page view, 30 per minute; past either, one 'capped'.
-        if (msgView >= 10 || msgTimes.length >= 30) {
-          if (msgCapped) return;
-          msgCapped = true;
-          props.$msg_class = 'capped';
-        }
-        msgView++;
-        msgTimes.push(t);
-        captureInternal('$ui_message', props);
+        var props = msgProps(kind, tone, cl, msgNear(near, near === m), after, text.length);
+        if (tone === 'error') return msgRefused(props);
+        if (!msgRecent(props)) msgSend(props);
       } catch (e) {}
     }
 
@@ -2304,6 +2526,7 @@
 
     document.addEventListener('click', onClick, true);
     document.addEventListener('submit', onSubmit, true);
+    if (msgRules) document.addEventListener('invalid', onInvalid, true);
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('pointerup', onPointerUp, true);
     // Window capture: the first stop of every event, so the gesture is marked before a page handler that clicks (#1173).

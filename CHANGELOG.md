@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.2.5
+
+When the browser closes or crashes in the middle of a call, or while a page loads, more visits are now shown under the right person:
+
+- **`reset()`:** the next page now finishes a `reset()` that was cut off. Before, the visits after it could stay without a person. If the browser closes at the very start of `reset()`, it is still as if you had not called it. For a visitor who was identified before this update, the old behaviour can remain until they are identified again after a `reset()`, with other properties or after an `optOut()`.
+- **`identify()`:** the visits before it are now shown less often under the next person who logs in on that browser. More often than before, they stay without a person instead.
+
+Rarely worse than with 1.2.4:
+
+- Your site is open in two tabs or runs on several subdomains, and the browser closes or crashes in the middle of `reset()`: a visit is linked wrongly a little more often.
+- The browser closes or crashes in the middle of `identify()`, `optOut()` or, very rarely, `optIn()`: more visits stay without a person.
+- Your site is open in several tabs, and one of them calls `reset()`, `optOut()` or `optIn()`: after a few orders of calls, a visit stays without a person, or is shown under the next person who logs in.
+- Your own code clears the local storage, does not call `reset()`, and calls `identify()` again for the same person: the first visit of the next person can stay with the person before. If it clears the cookies too, a visit can stay without a person. Call `reset()` when a person signs out, also if you clear the storage.
+- The local storage is almost full: two people are shown as one person less often than with 1.2.4, but in some cases a visit can be shown under the wrong person where it was not before.
+
+Not solved yet: of the points under "Not solved yet" of 1.2.4, the last one is solved: two tabs, and a crash in the middle of `optIn()`. The two before it, about a crash in the middle of a call, happen less often now in total; the list above names the calls after which more visits stay without a person. The others still apply. The most important one: when your site is open in several tabs or runs on several subdomains, a visit can still be linked to the wrong person, or to nobody.
+
+**Use 1.2.5 on all pages of your site. If you have to go back, go back to 1.2.4, not to 1.2.3.** With 1.2.3 on some pages, or after 1.2.5, two people can be shown as one person. In our tests, this did not happen between 1.2.4 and 1.2.5, in either direction, unless the local storage was almost full.
+
+Also:
+
+- The `localStorage` key `__sq_ith` now also holds a hash of the user id alone. If one person is identified after another without a `reset()`, it can also hold a hash of the earlier person's user id. The SDK never sends it. If your privacy or cookie text describes this key, check that text.
+- On-screen messages (`$ui_message`) are off unless Sequential has switched them on for your project. Where they are on, the SDK now also notices more refused inputs, for example when the browser does not send a form because a field is empty, and takes fewer good messages for errors. It still sends only facts about the message, such as its kind, tone and length, never its text and never what the person typed. If another person is identified at that same moment, a message can count for that person. If `optIn()` follows right after `optOut()`, a message that a click before the `optOut()` caused can still be sent; 1.2.4 does this too, with the messages that it notices.
+- The script is larger: about 16 KB as our CDN sends it, about 14.5 KB before.
+
 ## 1.2.4
 
 When `identify()` names more than one person on a browser and `reset()` is not called in between:
